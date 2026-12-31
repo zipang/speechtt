@@ -12,4 +12,4 @@ gpui-kit = "0.9.1"
 
 [workspace.package]
 edition = "2024"
-version = "0.5.2"
+version = "1.6.0"
