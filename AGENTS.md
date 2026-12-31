@@ -387,6 +387,8 @@ of the rendered HTML.
 | AppImage (spec + `appimagetool`)                                                                     | <https://docs.appimage.org/packaging-guide/manual.html> · <https://docs.appimage.org/packaging-guide/distribution.html>                                           | AppDir layout, `AppRun`, `appimagetool` flags, publishing.        |
 | GitHub CLI (`gh`)                                                                                    | <https://cli.github.com/manual/gh_release_create>                                                                                                                 | Publishing the release that carries the AppImage.                 |
 | `cpal`, `enigo`, `arboard`, `rustfft`, `base64`, `async-channel`, `serde`, `serde_json`, `thiserror` | `https://docs.rs/<crate>/latest/<crate>/`                                                                                                                         | docs.rs is where these crates publish their API.                  |
+| `tray-icon` (cross-platform system tray, `ksni` backend on Linux)                                    | <https://docs.rs/tray-icon/latest/tray_icon/> · <https://crates.io/crates/tray-icon>                                                                              | `TrayIconBuilder`, `Icon`, `menu`, `TrayIconEvent`, `MenuEvent`.  |
+| `global-hotkey` (cross-platform global shortcuts: X11, macOS, Windows)                               | <https://docs.rs/global-hotkey/latest/global_hotkey/> · <https://crates.io/crates/global-hotkey>                                                                  | `GlobalHotKeyManager`, `GlobalHotKeyEvent`, `HotKey`, `Code`.     |
 
 Rules that go with the table:
 
