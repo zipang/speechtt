@@ -344,16 +344,27 @@ All gates must be green with **zero warnings**. Do not weaken, skip, or
   display to take screenshots, record video bursts, or tune animations via
   snapshot scripts — verify via headless tests (`cargo test`) and let the user
   perform the visual review.
-- Don't write **UI composition tests**. An interface is reworked continuously —
-  reordering rows, adding or hiding a control, dropping a badge — and every test
-  that pins _which_ elements a screen draws, _in what order_, or _whether_ one
-  is present must be deleted the next time the layout improves. That makes it
-  pure friction. Never assert positions, offsets, alignment, baselines,
-  centring, spacing, sizes, or geometry either, and never enumerate the rows a
-  screen renders or their order. Cover **functions, state transitions and
-  wiring**: the controller rule, the value a menu commits, the save path, the
-  window that opens. The element ids a test clicks to drive a flow are fine;
-  asserting that an element exists as an end in itself is not.
+- Don't write **UI composition or UI-detail tests**. An interface is reworked
+  continuously — reordering rows, renaming or hiding a control, dropping a
+  badge, rewording a label, retuning a tone or animation — and every test that
+  pins _which_ elements a screen draws, _in what order_, or _whether_ one is
+  present must be deleted the next time the layout improves. That makes it pure
+  friction. Never assert:
+  - element presence/absence as an end in itself (`debug_bounds(id).is_none()`),
+    row counts, or render order;
+  - positions, offsets, alignment, baselines, centring, spacing, sizes, or
+    geometry (including hardcoded pointer offsets into a card or widget);
+  - exact user-facing wording (error sentences, hints, option labels, status
+    strings like `"Copied"`/`"Saved"`, or helper-formatted error text) — assert
+    the typed variant, length budget, secret/path redaction, or dynamic cause
+    substring instead;
+  - visual tones, easing/animation curves, or internal timing constants outside
+    a deliberate design-system contract;
+  - internal sub-element selectors or menu item ordering when driving a control.
+  Cover **functions, state transitions and wiring**: the controller rule, the
+  value a menu commits, the save path, the window that opens. The element ids a
+  test clicks to drive a flow are fine; asserting that an element exists, looks
+  a certain way, or reads verbatim as a given string is not.
 - Don't touch files outside a ticket's `Scope Boundary`.
 - Don't leak secrets in `Debug`, `Display`, error messages, logs, or tests.
 - Don't use `npm`, `npx`, `tsc`, or `vitest` — Bun only for JS/TS.
