@@ -106,6 +106,7 @@ Decisions, deviations, verification output.
 | [T0013](done/T0013-window-geometry-memory.md)                   | Remember the window size and position                                           | Rust core + UI                                            |
 | [T0014](done/T0014-help-model-catalogue-tab.md)                 | Help dialog model-catalogue tab and a single gateway provider                   | Bun worker + Rust core/UI                                 |
 | [T0015](done/T0015-transcribe-local-media-file.md)              | Transcribe a local audio or video file                                          | Bun worker + Rust core/UI                                 |
+| [T0016](done/T0016-dependency-bootstrap-script.md)              | Dependency bootstrap for Bun and ffmpeg, and a welcome README                   | Tooling (TypeScript/Bun) + docs                           |
 | [T0017](done/T0017-mode-chooser-and-nameless-sessions.md)       | Mode chooser and nameless sessions                                              | Rust core/UI + design system                              |
 | [T0018](done/T0018-typography-scale-and-round-button-polish.md) | Three-size typography scale and round-button polish                             | Rust UI + design system                                   |
 | [T0019](done/T0019-one-view-per-file.md)                        | One view per file under `views/`                                                | Rust UI (refactor)                                        |
@@ -126,6 +127,7 @@ Decisions, deviations, verification output.
 | [T0036](done/T0036-gpui-kit-0-9-migration.md)                   | Migrate the UI to gpui-kit 0.9.1                                                | Rust UI (framework bump)                                  |
 | [T0037](done/T0037-launch-smoke-gate.md)                        | A gate that launches the built binary                                           | Rust UI (test infrastructure)                             |
 | [T0038](done/T0038-appimage-release-pipeline.md)                | Build an installable AppImage and publish it on GitHub Releases                 | Tooling (TypeScript/Bun) + Rust core + docs               |
+| [T0040](done/T0040-bun-runtime-and-settings-recovery.md)        | Find `bun`, and never leave Settings as a dead end                              | Rust core + Rust UI + docs                                |
 | [T0041](done/T0041-release-version-and-header.md)               | Version bump per release, the version in the header, and `bun run release`      | Tooling (TypeScript/Bun) + Rust UI + docs                 |
 | [T0042](done/T0042-settings-density-and-order.md)               | Settings fits, leads with what matters, and drops the empty choice              | Rust UI + design system                                   |
 | [T0043](done/T0043-dialogs-are-windows-not-views.md)            | Dialogs are their own windows, not views of the widget                          | Rust UI + design-system gate                              |
@@ -136,10 +138,7 @@ _(none)_
 
 ### Review
 
-| Ticket                                                     | Title                                                         | Track                           |
-| ---------------------------------------------------------- | ------------------------------------------------------------- | ------------------------------- |
-| [T0016](review/T0016-dependency-bootstrap-script.md)       | Dependency bootstrap for Bun and ffmpeg, and a welcome README | Tooling (TypeScript/Bun) + docs |
-| [T0040](review/T0040-bun-runtime-and-settings-recovery.md) | Find `bun`, and never leave Settings as a dead end            | Rust core + Rust UI + docs      |
+_(none)_
 
 ### Planned
 
