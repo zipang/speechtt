@@ -141,10 +141,10 @@ fn the_spacing_gate_checks_the_dialogs_too() {
         .iter()
         .map(|file| relative(file))
         .collect();
-    for expected in ["dialogs/settings.rs", "views/session_setup.rs"] {
+    for directory in ["dialogs/", "views/"] {
         assert!(
-            names.iter().any(|name| name == expected),
-            "the spacing gate must read {expected}; it reads:\n{}",
+            names.iter().any(|name| name.starts_with(directory)),
+            "the spacing gate must read at least one file under {directory}; it reads:\n{}",
             names.join("\n")
         );
     }

@@ -242,23 +242,23 @@ fn dynamic_messages_name_the_cause_and_stay_within_the_strip_budget() {
         code: "stream_failed".into(),
         detail: "provider down".into(),
     };
-    assert_eq!(
-        backend.message(),
-        "The transcription backend failed: provider down."
-    );
+    let message = backend.message();
+    assert!(message.contains("provider down"), "{message}");
+    assert!(!message.ends_with(".."), "{message}");
+    assert!(message.chars().count() <= 160, "{message}");
     assert_eq!(backend.detail().as_deref(), Some("provider down"));
 
     let protocol = AppError::ProtocolError("bad line".into());
-    assert_eq!(
-        protocol.message(),
-        "The transcription backend sent an unexpected message: bad line."
-    );
+    let message = protocol.message();
+    assert!(message.contains("bad line"), "{message}");
+    assert!(!message.ends_with(".."), "{message}");
+    assert!(message.chars().count() <= 160, "{message}");
 
     let save = AppError::SaveFailed("permission denied".into());
-    assert_eq!(
-        save.message(),
-        "Could not save the transcript: permission denied."
-    );
+    let message = save.message();
+    assert!(message.contains("permission denied"), "{message}");
+    assert!(!message.ends_with(".."), "{message}");
+    assert!(message.chars().count() <= 160, "{message}");
 
     let long = AppError::BackendFailed {
         code: "stream_failed".into(),
@@ -271,10 +271,9 @@ fn dynamic_messages_name_the_cause_and_stay_within_the_strip_budget() {
         code: "stream_failed".into(),
         detail: "Nothing was recorded.".into(),
     };
-    assert_eq!(
-        trailing.message(),
-        "The transcription backend failed: Nothing was recorded."
-    );
+    let message = trailing.message();
+    assert!(message.contains("Nothing was recorded."), "{message}");
+    assert!(!message.ends_with(".."), "{message}");
 }
 
 #[test]
@@ -337,10 +336,9 @@ fn an_unsupported_file_type_logs_one_line_without_the_path() {
     assert!(!line.contains('/'), "a path leaked: {line}");
     assert!(!line.contains("pdf"), "{line}");
     assert_eq!(AppError::UnsupportedFileType.detail(), None);
-    assert_eq!(
-        AppError::UnsupportedFileType.message(),
-        "That is not an audio or video file."
-    );
+    let message = AppError::UnsupportedFileType.message();
+    assert!(!message.is_empty());
+    assert!(message.chars().count() <= 160, "{message}");
 }
 
 #[test]

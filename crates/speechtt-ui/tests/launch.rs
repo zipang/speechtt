@@ -217,12 +217,19 @@ fn an_exit_inside_the_window_fails_the_launch() {
     use std::os::unix::process::ExitStatusExt;
 
     let clean = exited(ExitStatus::from_raw(0), "before its window");
-    assert!(clean.contains("status 0"), "{clean}");
-    assert!(clean.contains("never opened a window"), "{clean}");
-
     let crashed = exited(ExitStatus::from_raw(1 << 8), "before its window");
-    assert!(crashed.contains("exit status: 1"), "{crashed}");
-    assert!(!crashed.contains("status 0"), "{crashed}");
+    assert!(
+        clean.contains("before its window"),
+        "the diagnostic names when the exit happened: {clean}"
+    );
+    assert!(
+        crashed.contains("before its window"),
+        "the diagnostic names when the exit happened: {crashed}"
+    );
+    assert_ne!(
+        clean, crashed,
+        "a clean exit and a crash must produce distinct diagnostics"
+    );
 }
 
 /// Judges a spawned widget by its liveness and its launch signal.

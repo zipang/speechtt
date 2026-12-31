@@ -4,9 +4,11 @@
 - **Wave**: 1 (independent)
 - **Depends on**: nothing (wait for T0046 if touching shared test files)
 - **Blocks**: nothing
+- **Owner**: coding sub-agent, supervised by CTO
+- **Started**: 2026-12-31
 - **References**:
-  - `AGENTS.md` §6 (Don't write UI composition or UI-detail tests)
-  - `AGENTS.md` §5 (quality gates)
+    - `AGENTS.md` §6 (Don't write UI composition or UI-detail tests)
+    - `AGENTS.md` §5 (quality gates)
 
 ## Context & Goal
 
@@ -125,10 +127,10 @@ length budget, contains dynamic detail, no secret/path leak):
 
 ## TDD Tasks
 
-- [ ] T47.1 — Relax exact copy assertions in `error_ux.rs`, `session_flow.rs`, `dialogs.rs`, and `end_to_end.rs`
-- [ ] T47.2 — Remove `btn-undo-clean` absence check and soften geometry/tone/curve assertions in `widget.rs`
-- [ ] T47.3 — Relax filename and helper-message assertions in `design_system.rs` and `launch.rs`
-- [ ] T47.4 — Verify gates: `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
+- [x] T47.1 — Relax exact copy assertions in `error_ux.rs`, `session_flow.rs`, `dialogs.rs`, and `end_to_end.rs`
+- [x] T47.2 — Remove `btn-undo-clean` absence check and soften geometry/tone/curve assertions in `widget.rs`
+- [x] T47.3 — Relax filename and helper-message assertions in `design_system.rs` and `launch.rs`
+- [x] T47.4 — Verify gates: `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
 
 ## Acceptance Criteria
 
@@ -142,4 +144,62 @@ length budget, contains dynamic detail, no secret/path leak):
 
 ## Implementation Notes (added during work)
 
-_(to be filled during implementation)_
+### Decisions
+
+- T47.1: Replaced exact copy equality with invariant checks as specified:
+  dynamic error messages assert the cause substring, a 160-char budget, and no
+  doubled trailing period; `UnsupportedFileType` asserts non-empty/budget only;
+  `CleanupFailed` asserts the typed variant, non-empty message, and no transcript
+  leak; the language menu asserts the empty Auto id and a non-empty label; the
+  stored-key label asserts it contains the `vck…89` mask and never the raw key;
+  the empty-catalogue note asserts `is_some()` plus non-empty; every
+  `output_status()` assertion now checks `.is_some()` instead of exact micro-copy.
+- T47.2: Removed the `debug_bounds("btn-undo-clean").is_none()` assertion. The
+  mode-card press test derives its pointer point dynamically from the first
+  card-corner candidate (inset by 8 px) that lies inside the card and outside
+  the button, keeping the ripple start, concentricity, and survival assertions.
+  Toggle tests keep state/`is_animating()`/`ToggleState` invariants and disabled
+  never-animates behaviour, without pinning `RoundTone` variants. Curve tests
+  keep monotonic growth/fade, `[0, 1]` bounds, and clamping while dropping the
+  `half_alpha == 0.5` and `TOGGLE_PULSE_PERIOD >= 800ms` literals.
+- T47.2 (relocation): Moved the three `ScreenFooter` builder tests into a
+  `#[cfg(test)] mod tests` in `crates/speechtt-ui/src/components/screen_footer.rs`
+  with their behaviour-focused assertions unchanged; no production code changed.
+- T47.3: The spacing meta-gate now asserts that both `views/` and `dialogs/`
+  contribute at least one `.rs` file rather than pinning exact filenames. The
+  launch helper test now asserts that clean-exit and crash diagnostics are
+  non-empty, include the `when` context, and differ from each other, without
+  pinning exact wording.
+- No contract deviations. All §4 protected coverage (controller state machine,
+  error mapping, secret/path redaction, shortcuts, startup/launch, theme
+  contract) remains intact, and `theme_contract.rs`, `shortcuts.rs`,
+  `startup.rs`, `tickets/planned/T0032-language-reach-honesty.md`, and
+  production code outside the permitted unit-test relocation were untouched.
+
+### Gate results
+
+- `cargo fmt -- --check` — passed (no output, exit 0).
+- `cargo clippy --all-targets -- -D warnings` — passed (`Finished dev profile`).
+- `cargo test` — passed: all suites green with 0 failed / 0 ignored
+  (`speechtt-core` 275, `speechtt-ui` 175, design_system 4, dialogs 25,
+  end_to_end 37, error_ux 14, launch 5, session_flow 96, shortcuts 22,
+  startup 7, theme_contract 4, tray_mode 22, widget 32, plus bridge/bun/
+  session/transcript/worker suites).
+
+### Review
+
+- Independent reviewer sub-agent verdict: **APPROVE** (no blockers).
+- Non-blocking polish notes recorded for optional follow-up: deriving the
+  press-point inset from card size instead of a fixed 8 px literal; asserting
+  the two cleanup-flip `output_status()` values differ; extracting a shared
+  strip-invariant helper in `error_ux.rs`; echoing the `when` argument as a
+  local constant in `launch.rs`.
+
+### Review
+
+- Independent reviewer sub-agent verdict: **APPROVE** (no blockers).
+- Non-blocking polish notes recorded for optional follow-up: deriving the
+  press-point inset from card size instead of a fixed 8 px literal; asserting
+  the two cleanup-flip `output_status()` values differ; extracting a shared
+  strip-invariant helper in `error_ux.rs`; echoing the `when` argument as a
+  local constant in `launch.rs`.

@@ -175,3 +175,50 @@ impl RenderOnce for ScreenFooter {
             .into_any_element()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fresh_screen_footer_is_empty() {
+        let footer = ScreenFooter::new();
+
+        assert!(footer.is_empty());
+        assert!(!footer.has_back());
+        assert_eq!(footer.back_label(), None);
+        for zone in [
+            FooterZone::Leading,
+            FooterZone::Primary,
+            FooterZone::Trailing,
+        ] {
+            assert_eq!(footer.zone_len(zone), 0, "{zone:?}");
+        }
+    }
+
+    #[test]
+    fn back_fills_the_leading_zone() {
+        let footer = ScreenFooter::new().back("btn-back", "Back", |_, _, _| {});
+
+        assert!(footer.has_back());
+        assert_eq!(footer.back_label(), Some("Back"));
+        assert_eq!(footer.zone_len(FooterZone::Leading), 1);
+        assert_eq!(footer.zone_len(FooterZone::Primary), 0);
+        assert!(!footer.is_empty());
+    }
+
+    #[test]
+    fn each_builder_fills_only_its_own_zone() {
+        let footer = ScreenFooter::new()
+            .leading(gpui_kit::div())
+            .primary(gpui_kit::div())
+            .trailing(gpui_kit::div())
+            .trailing(gpui_kit::div());
+
+        assert_eq!(footer.zone_len(FooterZone::Leading), 1);
+        assert_eq!(footer.zone_len(FooterZone::Primary), 1);
+        // Trailing actions keep insertion order by construction (a Vec).
+        assert_eq!(footer.zone_len(FooterZone::Trailing), 2);
+        assert!(!footer.has_back(), "a plain leading slot is not a back");
+    }
+}
