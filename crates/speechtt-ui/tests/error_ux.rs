@@ -361,6 +361,9 @@ fn error_messages_never_contain_secret_material_or_transcript_text() {
         language_model: None,
         bun_executable: String::new(),
         api_key: Some(secret.into()),
+        start_in_tray: false,
+        tray_icon_theme: String::new(),
+        global_shortcut: String::new(),
     };
     let debug = format!("{change:?}");
     assert!(debug.contains("REDACTED"), "{debug}");

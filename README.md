@@ -32,10 +32,9 @@ A desktop launcher starts the app directly instead of through a shell, so it
 inherits neither `~/.bashrc`, `~/.zshrc` nor the `PATH` they build. A terminal
 may therefore find `bun` while the AppImage started from a menu does not. The
 app also looks in `~/.bun/bin/bun`, `/usr/local/bin/bun` and
-`/opt/bun/bin/bun`. If `bun` lives somewhere else, open **Settings** and fill the
-**Bun path** row — the widget opens Settings by itself when it cannot start the
-worker, and saving the path starts it without restarting the app. To fix the
-environment instead, export `PATH` for the graphical session from
+`/opt/bun/bin/bun`. If `bun` lives somewhere else, set `bun_executable` in
+`~/.config/speechtt/settings.json` to its path (the Settings dialog has no row
+for this override), or export `PATH` for the graphical session from
 `~/.config/environment.d/bun.conf` (for example
 `PATH=$HOME/.bun/bin:$PATH`), then log out and back in.
 
@@ -54,9 +53,19 @@ building from source.
   you choose in Settings.
 - **Window-scoped shortcuts** — `Space`, `Enter`, `Ctrl`/`Cmd`+`S`, `F1` and `F2`
   act only while the widget, or one of its dialogs, holds focus, and only in the
-  state where they can act. No keystroke is taken from another application.
-- **Single process** — the widget, the domain logic and the worker bridge live
-  in one binary; there is no daemon and no background service.
+  state where they can act. Unless tray mode is enabled, no keystroke is taken
+  from another application.
+- **Tray mode and global dictation** — launch with `--tray` or `--daemon`, or
+  enable **Start in system tray** in Settings, to stay resident in the system
+  tray without a visible widget window. One global shortcut (default
+  `Ctrl+Alt+Space`) starts live dictation from any application; pressing it
+  again stops, waits for the transcript, pastes it into the focused field and
+  restores the previous plain-text clipboard. Left-clicking the tray icon
+  toggles the widget window, the context menu offers **Help**, **Settings** and
+  **Quit**, and closing the widget window keeps the process resident.
+- **Single process** — the widget, the domain logic, the tray mode and the worker
+  bridge live in one binary; tray mode runs the same process with no separate
+  daemon or service to install.
 
 ## Requirements
 
@@ -176,7 +185,30 @@ from the mode chooser.
 in the same place as the table above but is not one of its rows, so it does not
 appear in the Help dialog. That dialog's Shortcuts tab is generated from the same
 binding table the application registers, so its rows and the keymap cannot
-disagree. The set is fixed: there is no rebinding.
+disagree. The window-scoped set is fixed: there is no rebinding.
+
+### Tray mode and the global shortcut
+
+| Launch or action               | How                                                             |
+| ------------------------------ | --------------------------------------------------------------- |
+| Start resident in the tray     | `speechtt-ui --tray` or `speechtt-ui --daemon`                  |
+| Start in the tray on every run | Settings → SYSTEM → **Start in system tray**                    |
+| Start / stop global dictation  | `Ctrl`+`Alt`+`Space` by default; change it in Settings → SYSTEM |
+| Toggle the widget window       | Left-click the tray icon; right-click for Help, Settings, Quit  |
+
+The global shortcut starts a live take without focusing SpeechTT; pressing it
+again stops the take, waits for the final transcript, pastes it into the active
+application and restores the previous plain-text clipboard (no restore is
+attempted for non-text clipboard content or a failed paste). If the shortcut
+cannot be registered — for example it is already taken by another application —
+the app keeps running and Settings names the conflicting shortcut so you can
+choose another one. Leave the **Global shortcut** field empty to use the default.
+
+**Linux session limits:** global shortcut capture and synthetic paste require
+an X11 session (or XWayland for the shortcut). A pure Wayland session cannot
+register global shortcuts or synthesize the paste keystroke, so tray-mode
+dictation into another application is unavailable there; the widget's own
+window-scoped shortcuts and buttons are unaffected.
 
 ## Project layout
 
@@ -332,10 +364,14 @@ patch-level change, and the minor number is reserved for a feature line a human
 decides on. They then read the version back from `cargo metadata`, so the
 AppImage file name and the version the widget reports (`V<version>` in the header
 and in the Help footer) come from the same number.
-They bundle the worker, build the release widget, stage and package the AppDir,
-write `dist/SpeechTT-<version>-<arch>.AppImage` with its `.sha256` companion, and
+They bundle the worker, build the release widget, verify its embedded version
+label (`SPEECHTT V<version>`), stage and package the AppDir, write
+`dist/SpeechTT-<version>-<arch>.AppImage` with its `.sha256` companion, and
 print the `gh release create` command. Commit `Cargo.toml`, `Cargo.lock` and
-`package.json` with the release.
+`package.json` with the release. The AppDir desktop entry carries the spec
+`Version=1.0`, the app version as `X-AppVersion`, `StartupWMClass=speechtt` so
+taskbars group the window under its icon, and a **Start in tray** action that
+launches `speechtt-ui --tray`.
 
 `bun run release` goes one step further and runs that command, so the artifact is
 published as a GitHub release titled `SpeechTT <version>`; `gh release create
@@ -368,7 +404,8 @@ Opt out explicitly when the run is not a release:
   example while checking a change to the packaging script.
 - `--no-build` repackages the existing binary and worker and never bumps,
   because a new number would name an artifact whose binary reports the old one.
-  Without `--no-bump` it prints one line saying the bump was skipped.
+  It verifies the reused binary embeds `SPEECHTT V<version>` and fails if it
+  does not. Without `--no-bump` it prints one line saying the bump was skipped.
 - `--release` also runs `gh release create` for the artifact the run produced;
   `--release --no-build` republishes the artifact already in `dist/`.
 - `--allow-dirty` skips the clean-tree check `--release` makes.
@@ -390,8 +427,9 @@ Opt out explicitly when the run is not a release:
 
 SpeechTT builds and runs as a single desktop application: the session workflow,
 live dictation, file transcription, the gateway adapter, settings persistence,
-the output adapters and the window-scoped shortcuts are implemented and covered
-by the suites listed above. Remaining work — further UI polish, packaging and the
-open product decisions — is tracked on the Kanban board in
+the output adapters, the window-scoped shortcuts and the opt-in tray mode with
+its global dictation shortcut are implemented and covered by the suites listed
+above. Remaining work — further UI polish, packaging and the open product
+decisions — is tracked on the Kanban board in
 [`tickets/`](tickets/README.md), which is the authoritative record of what is
 planned, in progress and done.

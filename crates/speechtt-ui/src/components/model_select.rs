@@ -7,7 +7,8 @@
 //! it from a [`SelectSnapshot`]; `DialogWindow` owns the
 //! [`SettingsSelectFields`] quartet — provider, the two take defaults, the
 //! cleanup model — plus the dictation-language menu from
-//! [`crate::components::LanguageSelect`], and refreshes them from a
+//! [`crate::components::LanguageSelect`] and the system-tray icon theme menu
+//! from [`crate::components::TrayIconSelect`], and refreshes them from a
 //! [`SettingsSnapshot`].
 //!
 //! Implements `DESIGN.md` § "Session setup form" and § "Settings panel": the
@@ -23,7 +24,8 @@ use gpui_kit::{App, ElementId, Entity, IntoElement, RenderOnce, SharedString, Wi
 use speechtt_core::protocol::TranscriptionMode;
 
 use crate::components::language_select::apply_languages;
-use crate::components::{Label, LanguageItem, TranscriptionModeBadge};
+use crate::components::tray_icon_select::apply_tray_icon_themes;
+use crate::components::{Label, LanguageItem, TranscriptionModeBadge, TrayIconItem};
 use crate::controller::SelectOption;
 
 /// Case-insensitive substring match over an id or a label.
@@ -323,8 +325,8 @@ impl SelectFields {
 }
 
 /// The choices and selections the Settings dialog should show: every provider,
-/// the streaming default, the batch default, the cleanup model and the dictation
-/// language.
+/// the streaming default, the batch default, the cleanup model, the dictation
+/// language and the system-tray icon theme.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SettingsSnapshot {
     pub providers: Vec<SelectOption>,
@@ -341,6 +343,9 @@ pub struct SettingsSnapshot {
     /// Offered dictation languages, Auto first.
     pub languages: Vec<SelectOption>,
     pub selected_language: Option<String>,
+    /// Offered system-tray icon themes: Dark and Light.
+    pub tray_icon_themes: Vec<SelectOption>,
+    pub selected_tray_icon_theme: Option<String>,
 }
 
 impl SettingsSnapshot {
@@ -352,14 +357,15 @@ impl SettingsSnapshot {
 }
 
 /// The Settings dialog's select states — provider, streaming default, batch
-/// default, cleanup model and dictation language — plus the snapshot they were
-/// last built from.
+/// default, cleanup model, dictation language and system-tray icon theme — plus
+/// the snapshot they were last built from.
 pub struct SettingsSelectFields {
     provider: Entity<SelectState<SearchableVec<ProviderOption>>>,
     streaming: Entity<SelectState<SearchableVec<ModelOption>>>,
     batch: Entity<SelectState<SearchableVec<ModelOption>>>,
     cleanup: Entity<SelectState<SearchableVec<ModelOption>>>,
     language: Entity<SelectState<SearchableVec<LanguageItem>>>,
+    tray_icon: Entity<SelectState<SearchableVec<TrayIconItem>>>,
     applied: Option<SettingsSnapshot>,
 }
 
@@ -386,12 +392,21 @@ impl SettingsSelectFields {
                 cx,
             )
         });
+        let tray_icon = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(Vec::<TrayIconItem>::new()),
+                None,
+                window,
+                cx,
+            )
+        });
         Self {
             provider,
             streaming,
             batch,
             cleanup,
             language,
+            tray_icon,
             applied: None,
         }
     }
@@ -421,6 +436,12 @@ impl SettingsSelectFields {
     #[must_use]
     pub fn language(&self) -> &Entity<SelectState<SearchableVec<LanguageItem>>> {
         &self.language
+    }
+
+    /// The system-tray icon theme menu.
+    #[must_use]
+    pub fn tray_icon(&self) -> &Entity<SelectState<SearchableVec<TrayIconItem>>> {
+        &self.tray_icon
     }
 
     /// Rebuilds the menus only when `snapshot` differs from the last one
@@ -461,6 +482,13 @@ impl SettingsSelectFields {
             &self.language,
             &snapshot.languages,
             &snapshot.selected_language,
+            window,
+            cx,
+        );
+        apply_tray_icon_themes(
+            &self.tray_icon,
+            &snapshot.tray_icon_themes,
+            &snapshot.selected_tray_icon_theme,
             window,
             cx,
         );

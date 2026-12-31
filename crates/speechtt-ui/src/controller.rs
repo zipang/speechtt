@@ -19,11 +19,14 @@ use std::time::{Duration, Instant, SystemTime};
 use gpui_kit::SharedString;
 use speechtt_core::audio::AudioError;
 use speechtt_core::backend::{BackendError, SttEventReceiver, SttSessionSink};
+use speechtt_core::hotkey::{GlobalShortcutSpec, HotkeyError};
 use speechtt_core::media::is_media_path;
 use speechtt_core::output::OutputError;
 use speechtt_core::output::clipboard::{ClipboardSink, CopySummary, copy_transcript};
 use speechtt_core::output::file::{FileOpener, SavedFile, TranscriptFormat, save_transcript_to};
-use speechtt_core::output::paste::PasteSink;
+use speechtt_core::output::paste::{
+    DEFAULT_RESTORE_DELAY, PasteOutcome, PasteSink, copy_paste_and_restore,
+};
 use std::collections::BTreeMap;
 
 use speechtt_core::protocol::{
@@ -31,7 +34,7 @@ use speechtt_core::protocol::{
     SecretString, SttCommand, SttEvent, TranscriptionMode,
 };
 use speechtt_core::session::{FinishedSession, SessionField, SessionMachine, SessionState};
-use speechtt_core::settings::{DEFAULT_PROVIDER, Settings, SettingsError};
+use speechtt_core::settings::{DEFAULT_PROVIDER, Settings, SettingsError, TrayIconTheme};
 use speechtt_core::transcript::TranscriptBuffer;
 
 /// Mock audio source until device enumeration lands (Phase 3).
@@ -412,7 +415,8 @@ pub enum ConnectionState {
 /// launch; `SpeechTtApp` turns it into the Settings window it opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartupSettingsAction {
-    /// The `bun` runtime could not be found: the `Bun path` row is the fix.
+    /// The `bun` runtime could not be found: the persisted `bun_executable`
+    /// override (or the environment) is the fix.
     BunPath,
     /// The backend is missing for another reason: the dialog names it.
     Backend,
@@ -727,6 +731,36 @@ impl HelpTab {
     }
 }
 
+/// Which page the Settings dialog shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SettingsTab {
+    /// Gateway credential and model defaults.
+    #[default]
+    Gateway,
+    /// Tray residency and global shortcut.
+    System,
+}
+
+impl SettingsTab {
+    /// Stable tab index used by the UI's `TabBar`.
+    #[must_use]
+    pub fn index(self) -> usize {
+        match self {
+            Self::Gateway => 0,
+            Self::System => 1,
+        }
+    }
+
+    /// Inverse of [`Self::index`]; unknown indices fall back to Gateway.
+    #[must_use]
+    pub fn from_index(index: usize) -> Self {
+        match index {
+            1 => Self::System,
+            _ => Self::Gateway,
+        }
+    }
+}
+
 /// Hint shown under the API key row when a stored key cannot be revealed.
 pub const STORED_KEY_REVEAL_HINT: &str =
     "Stored keys are never displayed; paste a new key to replace it.";
@@ -752,6 +786,13 @@ pub struct SettingsDraft {
     pub api_key: String,
     /// `true` when a key was already stored and the field is untouched.
     pub api_key_unchanged: bool,
+    /// Start resident in the system tray without opening the main window.
+    pub start_in_tray: bool,
+    /// Persisted tray icon theme value: empty or `dark` for dark panels,
+    /// `light` for light panels.
+    pub tray_icon_theme: String,
+    /// Raw global shortcut input; empty means the default.
+    pub global_shortcut: String,
 }
 
 impl fmt::Debug for SettingsDraft {
@@ -773,6 +814,9 @@ impl fmt::Debug for SettingsDraft {
                 },
             )
             .field("api_key_unchanged", &self.api_key_unchanged)
+            .field("start_in_tray", &self.start_in_tray)
+            .field("tray_icon_theme", &self.tray_icon_theme)
+            .field("global_shortcut", &self.global_shortcut)
             .finish()
     }
 }
@@ -791,6 +835,13 @@ pub struct SettingsChange {
     /// Absolute `bun` path, or empty to resolve it automatically.
     pub bun_executable: String,
     pub api_key: Option<String>,
+    /// Start resident in the system tray without opening the main window.
+    pub start_in_tray: bool,
+    /// Tray icon theme value: empty or `dark` for dark panels, `light` for
+    /// light panels.
+    pub tray_icon_theme: String,
+    /// Canonical global shortcut, or empty for the default.
+    pub global_shortcut: String,
 }
 
 impl fmt::Debug for SettingsChange {
@@ -804,8 +855,24 @@ impl fmt::Debug for SettingsChange {
             .field("language_model", &self.language_model)
             .field("bun_executable", &self.bun_executable)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("start_in_tray", &self.start_in_tray)
+            .field("tray_icon_theme", &self.tray_icon_theme)
+            .field("global_shortcut", &self.global_shortcut)
             .finish()
     }
+}
+
+/// What the global dictation shortcut should do on the next press.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyIntent {
+    /// A live take was started; capture audio and show the recording state.
+    StartLiveTake,
+    /// A take was stopped; wait for its final transcript and paste it back.
+    StopAndPaste,
+    /// The app cannot dictate: open the widget and Settings for recovery.
+    OpenRecovery,
+    /// The press applies to nothing in the current state.
+    Noop,
 }
 
 /// One entry offered by a provider or model dropdown.
@@ -1034,6 +1101,14 @@ pub struct SessionController {
     active_dialog: Option<Dialog>,
     /// Page shown by the Help dialog.
     help_tab: HelpTab,
+    /// Page shown by the Settings dialog.
+    settings_tab: SettingsTab,
+    /// Last global-shortcut registration or validation failure, shown as an
+    /// `InfoNote` on the Settings System tab.
+    hotkey_error: Option<String>,
+    /// The current take was started from the global shortcut and must paste
+    /// with clipboard restore when it finishes.
+    paste_and_restore_on_finish: bool,
     settings_draft: SettingsDraft,
     /// Persisted settings once the composition root has loaded them.
     settings: Option<Settings>,
@@ -1084,6 +1159,12 @@ impl fmt::Debug for SessionController {
             .field("file_take_stopped_early", &self.file_take_stopped_early)
             .field("active_dialog", &self.active_dialog)
             .field("help_tab", &self.help_tab)
+            .field("settings_tab", &self.settings_tab)
+            .field("hotkey_error", &self.hotkey_error)
+            .field(
+                "paste_and_restore_on_finish",
+                &self.paste_and_restore_on_finish,
+            )
             .field("settings_draft", &self.settings_draft)
             .field("settings", &self.settings)
             .field(
@@ -1146,6 +1227,9 @@ impl SessionController {
             final_transcript_pending: false,
             active_dialog: None,
             help_tab: HelpTab::default(),
+            settings_tab: SettingsTab::default(),
+            hotkey_error: None,
+            paste_and_restore_on_finish: false,
             settings_draft: SettingsDraft::default(),
             settings: None,
             capabilities: None,
@@ -1590,7 +1674,7 @@ impl SessionController {
     pub fn pin_single_provider(&mut self) {
         let Some(providers) = self.capabilities.as_ref() else {
             // No catalogue yet: a fresh draft takes the guess so it can save
-            // once `Bun path` and a key are filled in.
+            // once a key is filled in.
             if self.settings_draft.provider.is_none() {
                 self.settings_draft.provider = Some(DEFAULT_PROVIDER.to_owned());
             }
@@ -1906,12 +1990,13 @@ impl SessionController {
                 let searched = join_paths(searched);
                 Some(format!(
                     "The bun runtime was not found, so the transcription backend could not start. \
-                     Install bun, or set its path below. Looked for: {searched}."
+                     Install bun, or set its path in the persisted `bun_executable` setting or the \
+                     environment. Looked for: {searched}."
                 ))
             }
             BackendFailure::NotExecutable { path } => Some(format!(
-                "The bun path below exists but is not executable: {}. Give that file the execute \
-                 permission, or set its correct path below.",
+                "The persisted bun path exists but is not executable: {}. Give that file the \
+                 execute permission, or update `bun_executable` in settings.json.",
                 path.display()
             )),
             BackendFailure::WorkerMissing { searched } => {
@@ -2009,12 +2094,15 @@ impl SessionController {
     /// Normally that is [`Self::settings_draft_valid`], whose provider check
     /// needs the catalogue. While the backend is unavailable no catalogue can
     /// arrive, and the draft was seeded from the persisted settings; requiring
-    /// one would leave the `Bun path` correction unsavable — the dead end this
-    /// dialog exists to escape. In that state a provider and a key are enough:
-    /// the two defaults may still be empty on a fresh install, and the next
-    /// catalogue lets the user choose them.
+    /// one would leave the recovery draft unsavable — the dead end this dialog
+    /// exists to escape. In that state a provider and a key are enough: the two
+    /// defaults may still be empty on a fresh install, and the next catalogue
+    /// lets the user choose them. An invalid global shortcut blocks both.
     #[must_use]
     pub fn settings_can_save(&self) -> bool {
+        if !self.settings_global_shortcut_valid() {
+            return false;
+        }
         if self.settings_draft_valid() {
             return true;
         }
@@ -2742,6 +2830,7 @@ impl SessionController {
         model_batch: Option<&str>,
         api_key_unchanged: bool,
     ) {
+        self.settings_tab = SettingsTab::default();
         self.settings_draft = SettingsDraft {
             provider: None,
             model_streaming: None,
@@ -2751,6 +2840,9 @@ impl SessionController {
             bun_executable: String::new(),
             api_key: String::new(),
             api_key_unchanged,
+            start_in_tray: false,
+            tray_icon_theme: String::new(),
+            global_shortcut: String::new(),
         };
         if let Some(provider) = provider
             && self.set_settings_provider(provider)
@@ -2775,6 +2867,18 @@ impl SessionController {
             .as_ref()
             .map(|settings| settings.bun_executable.clone())
             .unwrap_or_default();
+        self.settings_draft.start_in_tray = stored
+            .as_ref()
+            .map(|settings| settings.start_in_tray)
+            .unwrap_or(false);
+        self.settings_draft.global_shortcut = stored
+            .as_ref()
+            .map(|settings| settings.global_shortcut.clone())
+            .unwrap_or_default();
+        self.settings_draft.tray_icon_theme = stored
+            .as_ref()
+            .map(|settings| settings.tray_icon_theme.clone())
+            .unwrap_or_default();
         self.pin_single_provider();
         self.active_dialog = Some(Dialog::Settings);
     }
@@ -2784,9 +2888,10 @@ impl SessionController {
     /// The normal seeding validates the provider and model ids against the
     /// catalogue, which is absent exactly when the backend never started. The
     /// persisted ids are what the previous session used, so they are shown as
-    /// they are; the menus stay disabled, and the `Bun path` row is the only
-    /// editable field that matters in that state.
+    /// they are; the menus stay disabled while the persisted values remain
+    /// savable.
     pub fn open_settings_from_stored(&mut self) {
+        self.settings_tab = SettingsTab::default();
         let stored = self.settings.clone().unwrap_or_default();
         let has_key = stored.api_key(&stored.provider).is_some();
         self.settings_draft = SettingsDraft {
@@ -2798,6 +2903,9 @@ impl SessionController {
             bun_executable: stored.bun_executable.clone(),
             api_key: String::new(),
             api_key_unchanged: has_key,
+            start_in_tray: stored.start_in_tray,
+            tray_icon_theme: stored.tray_icon_theme.clone(),
+            global_shortcut: stored.global_shortcut.clone(),
         };
         self.pin_single_provider();
         self.active_dialog = Some(Dialog::Settings);
@@ -2806,7 +2914,106 @@ impl SessionController {
     /// Dismisses the open dialog and discards its draft (Cancel semantics).
     pub fn close_dialog(&mut self) {
         self.active_dialog = None;
+        self.settings_tab = SettingsTab::default();
         self.settings_draft = SettingsDraft::default();
+    }
+
+    /// The page currently shown by the Settings dialog.
+    #[must_use]
+    pub fn settings_tab(&self) -> SettingsTab {
+        self.settings_tab
+    }
+
+    /// Switches the Settings dialog page.
+    pub fn set_settings_tab(&mut self, tab: SettingsTab) {
+        self.settings_tab = tab;
+    }
+
+    /// Records a global-shortcut failure for the Settings System note.
+    pub fn note_hotkey_error(&mut self, message: impl Into<String>) {
+        self.hotkey_error = Some(message.into());
+    }
+
+    /// Clears the recorded global-shortcut failure.
+    pub fn clear_hotkey_error(&mut self) {
+        self.hotkey_error = None;
+    }
+
+    /// The note the Settings System tab draws, if any.
+    ///
+    /// A recorded registration failure (conflict, unsupported session) takes
+    /// precedence over the draft parse check; with no recorded failure, an
+    /// invalid non-empty draft names the shortcut the user typed without
+    /// attempting to register it. An empty draft means the default shortcut and
+    /// never produces a note.
+    #[must_use]
+    pub fn settings_hotkey_note(&self) -> Option<String> {
+        if let Some(error) = &self.hotkey_error {
+            return Some(error.clone());
+        }
+        let raw = self.settings_draft.global_shortcut.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        GlobalShortcutSpec::parse(raw)
+            .err()
+            .map(|error| hotkey_error_note(raw, &error))
+    }
+
+    /// Whether the draft's global shortcut is empty or valid.
+    #[must_use]
+    pub fn settings_global_shortcut_valid(&self) -> bool {
+        let raw = self.settings_draft.global_shortcut.trim();
+        raw.is_empty() || GlobalShortcutSpec::parse(raw).is_ok()
+    }
+
+    /// Whether the current take should paste with clipboard restoration.
+    #[must_use]
+    pub fn paste_and_restore_requested(&self) -> bool {
+        self.paste_and_restore_on_finish
+    }
+
+    /// Clears the global-dictation paste flag after its paste attempt.
+    pub fn clear_paste_and_restore(&mut self) {
+        self.paste_and_restore_on_finish = false;
+    }
+
+    /// Mirrors the `Start in system tray` switch into the draft.
+    pub fn set_settings_start_in_tray(&mut self, value: bool) {
+        self.settings_draft.start_in_tray = value;
+    }
+
+    /// The tray icon themes the Settings picker offers, in display order.
+    #[must_use]
+    pub fn settings_tray_icon_theme_options(&self) -> Vec<SelectOption> {
+        [
+            (TrayIconTheme::Dark, "Dark"),
+            (TrayIconTheme::Light, "Light"),
+        ]
+        .into_iter()
+        .map(|(theme, label)| SelectOption {
+            id: theme.as_str().to_owned(),
+            label: label.to_owned(),
+            mode: None,
+        })
+        .collect()
+    }
+
+    /// Selects the tray icon theme in the Settings draft.
+    ///
+    /// The value is trimmed, lowercased and canonicalized to `dark` or `light`;
+    /// an unrecognised value is rejected.
+    pub fn set_settings_tray_icon_theme(&mut self, value: &str) -> bool {
+        let Some(theme) = TrayIconTheme::parse(value) else {
+            return false;
+        };
+        self.settings_draft.tray_icon_theme = theme.as_str().to_owned();
+        true
+    }
+
+    /// Mirrors the `Global shortcut` field into the draft.
+    pub fn set_settings_global_shortcut(&mut self, value: impl Into<String>) {
+        self.settings_draft.global_shortcut = value.into();
     }
     /// Same effect as Cancel, named for the Escape key path.
     pub fn dismiss_dialog_with_escape(&mut self) {
@@ -2871,7 +3078,10 @@ impl SessionController {
         self.settings_draft.api_key_unchanged = false;
     }
 
-    /// Mirrors the `Bun path` field. Empty means "resolve automatically".
+    /// Mirrors the persisted `bun_executable` draft value.
+    ///
+    /// Empty means "resolve automatically". The Settings dialog draws no row
+    /// for this value; the draft still carries it through save and recovery.
     pub fn set_settings_bun_executable(&mut self, value: impl Into<String>) {
         self.settings_draft.bun_executable = value.into();
     }
@@ -2934,6 +3144,9 @@ impl SessionController {
             } else {
                 Some(self.settings_draft.api_key.clone())
             },
+            start_in_tray: self.settings_draft.start_in_tray,
+            tray_icon_theme: canonical_tray_icon_theme(&self.settings_draft.tray_icon_theme),
+            global_shortcut: canonical_shortcut(&self.settings_draft.global_shortcut),
         })
     }
 
@@ -3497,7 +3710,7 @@ impl SessionController {
         // authoritative final transcript, so the automatic copy/paste waits for
         // it instead of pasting a version the next event is about to replace.
         self.final_transcript_pending = true;
-        self.pending_auto_paste = self.auto_paste_enabled();
+        self.pending_auto_paste = self.paste_and_restore_on_finish || self.auto_paste_enabled();
 
         self.forget_clean();
         let (committed, live) = self.finished_transcript();
@@ -3621,6 +3834,7 @@ impl SessionController {
         self.written_path = None;
         self.pending_auto_paste = false;
         self.final_transcript_pending = false;
+        self.paste_and_restore_on_finish = false;
         self.forget_clean();
     }
 
@@ -3646,6 +3860,7 @@ impl SessionController {
         self.written_path = None;
         self.pending_auto_paste = false;
         self.final_transcript_pending = false;
+        self.paste_and_restore_on_finish = false;
         self.forget_clean();
     }
 
@@ -3686,6 +3901,109 @@ impl SessionController {
         self.dismiss_error();
         self.send_command(start);
         true
+    }
+
+    /// Whether the stored configuration can start a live dictation take.
+    ///
+    /// Requires an attached healthy backend, a stored key for the configured
+    /// provider, and a streaming default resolved by the loaded catalogue.
+    #[must_use]
+    pub fn global_dictation_ready(&self) -> bool {
+        if self.backend_unavailable() {
+            return false;
+        }
+        let Some(settings) = &self.settings else {
+            return false;
+        };
+        if settings.api_key(&settings.provider).is_none() {
+            return false;
+        }
+        self.provider_exists(&settings.provider)
+            && self.default_model_for(SessionMode::Live).is_some()
+    }
+
+    /// Handles one press of the global dictation shortcut.
+    ///
+    /// Starting a take prepares the live configuration from the persisted
+    /// settings and records without requiring the widget window; stopping
+    /// finishes the take and arms the paste-with-restore path. Returns the
+    /// intent the app must realise (capture, recovery, or no-op).
+    pub fn handle_global_hotkey_toggle(&mut self) -> HotkeyIntent {
+        match self.machine.state() {
+            SessionState::Blank | SessionState::Ready => {
+                if !self.global_dictation_ready() {
+                    return HotkeyIntent::OpenRecovery;
+                }
+                if self.file_take || self.awaiting_continue {
+                    self.new_take();
+                }
+                if self.mode != SessionMode::Live {
+                    self.mode = SessionMode::Live;
+                    let _ = self.machine.reset();
+                }
+                self.paste_and_restore_on_finish = true;
+                if !self.choose_mode(SessionMode::Live) || !self.start_recording_at(Instant::now())
+                {
+                    self.paste_and_restore_on_finish = false;
+                    return HotkeyIntent::OpenRecovery;
+                }
+                HotkeyIntent::StartLiveTake
+            }
+            SessionState::Recording | SessionState::Paused => {
+                if self.file_take {
+                    return HotkeyIntent::Noop;
+                }
+                self.paste_and_restore_on_finish = true;
+                if self.finish_take() {
+                    HotkeyIntent::StopAndPaste
+                } else {
+                    self.paste_and_restore_on_finish = false;
+                    HotkeyIntent::Noop
+                }
+            }
+        }
+    }
+
+    /// Copies, pastes and restores the finished take of a global dictation.
+    ///
+    /// Returns `None` when no global-dictation paste is pending; an empty take
+    /// produces [`AppError::NothingRecorded`] before touching either sink, and
+    /// a clipboard or paste failure is reported as its typed error.
+    pub fn paste_and_restore_finished_take(
+        &mut self,
+        clipboard: &mut dyn ClipboardSink,
+        paste: &mut dyn PasteSink,
+        wait: impl FnOnce(Duration),
+    ) -> Option<Result<PasteOutcome, AppError>> {
+        if !self.paste_and_restore_on_finish {
+            return None;
+        }
+        self.paste_and_restore_on_finish = false;
+        if self.finished_take_is_empty() {
+            return Some(Err(self.fail(AppError::NothingRecorded)));
+        }
+        let Some(result) = self.result.as_ref() else {
+            return Some(Err(self.fail(AppError::PasteFailed)));
+        };
+        let committed = result.committed.to_string();
+        let live = result.live.to_string();
+
+        Some(
+            match copy_paste_and_restore(
+                clipboard,
+                paste,
+                &committed,
+                &live,
+                DEFAULT_RESTORE_DELAY,
+                wait,
+            ) {
+                Ok(outcome) => {
+                    self.output_status = Some("Pasted".into());
+                    Ok(outcome)
+                }
+                Err(error) => Err(self.fail(AppError::from_output(error))),
+            },
+        )
     }
 
     // ----- Output actions ----------------------------------------------
@@ -3917,6 +4235,56 @@ impl SessionController {
     }
 }
 
+/// Canonicalizes a draft shortcut, leaving an empty field empty.
+///
+/// Invalid input is returned trimmed; the controller's save gate rejects it
+/// before a change is ever built.
+/// Canonicalizes the tray icon theme draft: empty stays empty, a valid theme
+/// becomes `dark` or `light`, and anything else is trimmed and lowercased.
+fn canonical_tray_icon_theme(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    TrayIconTheme::parse(trimmed).map_or_else(
+        || trimmed.to_ascii_lowercase(),
+        |theme| theme.as_str().to_owned(),
+    )
+}
+
+fn canonical_shortcut(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        GlobalShortcutSpec::parse(trimmed)
+            .map(|spec| spec.canonical())
+            .unwrap_or_else(|_| trimmed.to_owned())
+    }
+}
+
+/// The user-facing note for a shortcut failure, naming the attempted shortcut.
+#[must_use]
+pub fn hotkey_error_note(shortcut: &str, error: &HotkeyError) -> String {
+    let label = GlobalShortcutSpec::parse(shortcut)
+        .map(|spec| spec.display_caps().join("+"))
+        .unwrap_or_else(|_| shortcut.trim().to_owned());
+    match error {
+        HotkeyError::InvalidShortcut(_) => format!(
+            "“{label}” is not a valid shortcut. Use a modifier plus one key, for example Ctrl+Alt+Space."
+        ),
+        HotkeyError::AlreadyRegistered => format!(
+            "“{label}” is already registered by another application or the system. Choose a different shortcut."
+        ),
+        HotkeyError::Unsupported(reason) => format!(
+            "“{label}” cannot be registered on this session: {reason}. Choose a different shortcut."
+        ),
+        HotkeyError::Backend(reason) => {
+            format!("“{label}” could not be registered: {reason}. Choose a different shortcut.")
+        }
+    }
+}
+
 /// Join the two transcript parts the same way the clipboard adapter does.
 fn joined_text(committed: &str, live: &str) -> String {
     let committed = committed.trim();
@@ -4143,6 +4511,42 @@ mod tests {
     }
 
     #[test]
+    fn tray_icon_theme_draft_seeds_from_stored_and_canonicalizes_selection() {
+        let mut controller = SessionController::new();
+        controller.apply_settings(Settings {
+            tray_icon_theme: "light".to_owned(),
+            ..Settings::default()
+        });
+
+        controller.open_settings_from_stored();
+        assert_eq!(controller.settings_draft().tray_icon_theme, "light");
+
+        assert!(controller.set_settings_tray_icon_theme(" DARK "));
+        assert_eq!(controller.settings_draft().tray_icon_theme, "dark");
+        assert!(controller.set_settings_tray_icon_theme("light"));
+        assert_eq!(controller.settings_draft().tray_icon_theme, "light");
+        assert!(!controller.set_settings_tray_icon_theme("midnight"));
+        assert_eq!(controller.settings_draft().tray_icon_theme, "light");
+
+        let options = controller.settings_tray_icon_theme_options();
+        assert_eq!(
+            options
+                .iter()
+                .map(|option| (option.id.as_str(), option.label.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("dark", "Dark"), ("light", "Light")]
+        );
+    }
+
+    #[test]
+    fn tray_icon_theme_defaults_to_empty_in_a_fresh_draft() {
+        let mut controller = SessionController::new();
+        controller.open_settings();
+
+        assert_eq!(controller.settings_draft().tray_icon_theme, "");
+    }
+
+    #[test]
     fn save_returns_the_change_and_closes_the_dialog() {
         let mut controller = SessionController::new();
         assert!(valid_settings(&mut controller));
@@ -4158,6 +4562,9 @@ mod tests {
                 language_model: None,
                 bun_executable: String::new(),
                 api_key: Some("sk-test-key".to_string()),
+                start_in_tray: false,
+                tray_icon_theme: String::new(),
+                global_shortcut: String::new(),
             }
         );
         assert_eq!(controller.active_dialog(), None);
@@ -5596,7 +6003,7 @@ mod tests {
         assert_eq!(
             controller.check_startup_settings(),
             Some(StartupSettingsAction::BunPath),
-            "the Bun path row is the fix"
+            "the persisted bun_executable setting or environment is the fix"
         );
     }
 

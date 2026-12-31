@@ -8,8 +8,10 @@
 //! - [`controller`] — the pure session/view-model state (no window needed).
 //! - [`components`] — SpeechTT's `RenderOnce` visual pieces.
 //! - [`shortcuts`] — the window-scoped keyboard bindings and the Help rows.
-//! - [`startup`] — the startup seam: the installs and the window contract that
-//!   `run` wires together and the tests call directly.
+//! - [`startup`] — the startup seam: the installs, launch-mode helpers and the
+//!   window contract that `run` wires together and the tests call directly.
+//! - [`tray`] — the system-tray status vocabulary, [`tray::TrayBackend`] seam and
+//!   the `tray-icon` adapter.
 //! - [`app`] — the widget window view (shell now; dialogs next).
 
 pub mod app;
@@ -21,6 +23,7 @@ pub mod shortcuts;
 pub mod startup;
 pub mod theme;
 pub mod tokens;
+pub mod tray;
 
 mod dialogs;
 mod views;
@@ -140,9 +143,10 @@ pub fn minimum_window_size() -> Size<Pixels> {
 /// Runs the SpeechTT widget application (single process — PRODUCT.md §7).
 ///
 /// A wiring shell only: it builds the gpui-kit application, loads the persisted
-/// window layout, delegates every install and the window contract to
-/// [`startup`], opens the window, and reports the opened window with
-/// [`diagnostics::log_launched`]. Startup steps belong in
+/// settings, delegates every install, launch-mode decision and the window
+/// contract to [`startup`], opens the window, and reports it with
+/// [`diagnostics::log_launched`] for a normal launch or
+/// [`diagnostics::log_tray_started`] for a tray launch. Startup steps belong in
 /// [`startup::init_app`] and [`startup::window_options`], because a closure body
 /// handed to `gpui_kit::application().run` cannot be called by a test.
 pub fn run() {
@@ -156,10 +160,19 @@ pub fn run() {
             // Restore the last size/position before the window exists, so the
             // first frame is already at the right geometry. Loading the layout
             // stays with the caller: startup does no I/O.
-            let layout = JsonFileStore::new(JsonFileStore::default_path())
+            let stored = JsonFileStore::new(JsonFileStore::default_path())
                 .load()
-                .ok()
-                .and_then(|settings| settings.window);
+                .ok();
+            let launch = startup::LaunchOptions::from_args(std::env::args());
+            let tray_active = startup::should_start_in_tray(
+                launch,
+                stored
+                    .as_ref()
+                    .is_some_and(|settings| settings.start_in_tray),
+            );
+            cx.set_quit_mode(startup::quit_mode_for(tray_active));
+
+            let layout = stored.as_ref().and_then(|settings| settings.window);
             let displays: Vec<Bounds<Pixels>> = cx
                 .displays()
                 .iter()
@@ -167,15 +180,29 @@ pub fn run() {
                 .collect();
             let options = startup::window_options(layout, &displays);
 
-            gpui_kit::open_window(options, cx, |window, cx| {
-                window.set_window_title(app::APP_TITLE);
-                cx.new(|cx| app::SpeechTtApp::new(window, cx))
-            })
-            .expect("failed to open SpeechTT widget window");
+            if tray_active {
+                // Tray mode opens no visible widget: the window lives minimized
+                // only to host the view and keeps the process resident under
+                // `QuitMode::Explicit` while the tray and shortcut pump run.
+                gpui_kit::open_window(options, cx, |window, cx| {
+                    window.set_window_title(app::APP_TITLE);
+                    window.minimize_window();
+                    cx.new(|cx| app::SpeechTtApp::new_tray(window, cx))
+                })
+                .expect("failed to open SpeechTT widget window");
 
-            // The window exists and the widget view is built. `tests/launch.rs`
-            // waits for this line to tell a launched widget from one that is
-            // still initialising.
-            diagnostics::log_launched();
+                diagnostics::log_tray_started();
+            } else {
+                gpui_kit::open_window(options, cx, |window, cx| {
+                    window.set_window_title(app::APP_TITLE);
+                    cx.new(|cx| app::SpeechTtApp::new(window, cx))
+                })
+                .expect("failed to open SpeechTT widget window");
+
+                // The window exists and the widget view is built.
+                // `tests/launch.rs` waits for this line to tell a launched
+                // widget from one that is still initialising.
+                diagnostics::log_launched();
+            }
         });
 }

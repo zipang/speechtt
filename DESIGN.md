@@ -641,16 +641,21 @@ documentation, not decoration.
 
 ### Settings panel
 
-A 560px-wide card in `surface-card`, `rounded-lg`, `elevation-md`, with rows
-separated by 1px `brand.secondary` hairlines. The rows read top to bottom:
+A 560px-wide card in `surface-card`, `rounded-lg`, `elevation-md`, tabbed with
+the same underline `TabBar` pattern as the Help dialog: **AI GATEWAY** (the
+default page) and **SYSTEM**. Opening Settings always resets to AI GATEWAY.
 
-1. **Bun path** — the runtime the worker needs.
-2. **API key** — the credential, as a stacked row: title and description on the
+The AI GATEWAY rows read top to bottom:
+
+1. **API key** — the credential, as a stacked row: title and description on the
    label line, masked field spanning the row below.
-3. **Default Streaming Model**
-4. **Default Batch Model**
-5. **Cleanup Model**
-6. **Dictation Language**
+2. **Default Streaming Model**
+3. **Default Batch Model**
+4. **Cleanup Model**
+5. **Dictation Language**
+
+The optional `bun_executable` runtime override stays in the settings model and
+persists as before, but the Settings dialog draws no row for it.
 
 **Transcription Service** sits between the API key and the take defaults only
 while the catalogue offers more than one provider. A catalogue with at most one
@@ -669,8 +674,8 @@ centred between two rows. Consecutive rows are stacked without a gap; notes stay
 separate children of the dialog body and keep its gap.
 
 Every select uses the same components as the Session setup form, against the
-settings draft: `components::ProviderSelect`, `components::ModelSelect` and
-`components::LanguageSelect`. The provider menu lists every catalogue provider,
+settings draft: `components::ProviderSelect`, `components::ModelSelect`,
+`components::LanguageSelect` and `components::TrayIconSelect`. The provider menu lists every catalogue provider,
 and its empty trigger reads `Choose provider`. Both default-model menus stay
 disabled until a catalogue has arrived: a pinned provider names no model on its
 own, and a menu with nothing in it must not open. Each default-model row is
@@ -687,13 +692,6 @@ No row reports a connection. The dialog footer carries `components::BuildStatus`
 — the compiled version and the gateway state — exactly as the Help footer does,
 so an arriving catalogue or a newly saved key is reported in one place instead
 of on the row it happens to affect.
-
-**Bun path** — a `SettingRow` with an `Input`, on the first row because the
-worker cannot start without the runtime. Empty is the normal state: the runtime
-is resolved from the configured path, then `PATH`, then `~/.bun/bin/bun`,
-`/usr/local/bin/bun` and `/opt/bun/bin/bun`. A value is the user's explicit
-override, needed when a desktop launcher's `PATH` does not carry the directory a
-shell profile added. It is optional and never blocks Save.
 
 **Dictation Language** — _"The language you speak; improves cleanup accuracy"_;
 it closes the list because it fine-tunes the cleanup pass rather than deciding
@@ -725,6 +723,36 @@ field.
 The dictation language and the cleanup model are both **optional**: neither
 blocks Save, a take starts without either, and the cleanup action stays disabled
 until a model resolves.
+
+**SYSTEM** holds three dense `SettingRow`s in the same symmetric rhythm:
+
+- **Start in system tray** — _"Keep SpeechTT in the tray and dictate from any
+  application"_; the trailing control is a controlled
+  `gpui_kit::component::switch::Switch` used directly (no SpeechTT wrapper
+  component), toggling the persisted `start_in_tray` setting.
+- **System Tray Icon** — _"The icon that reads best on your system panel"_; the
+  trailing control is a non-searchable `components::TrayIconSelect` with two
+  entries over the persisted `tray_icon_theme` setting. **Dark** (value `dark`,
+  the default, also what an unset value means) draws the idle microphone in
+  off-white (`--color-text`) for dark panels. **Light** (value `light`) draws
+  the idle microphone in black ink (`--color-on-color`) for light panels. The
+  microphone silhouette is identical in both variants and cropped tight to the
+  glyph so it fills the tray canvas; the active Recording, Transcribing and
+  Error tints stay the same on both themes.
+- **Global shortcut** — _"System-wide shortcut to start and stop dictation.
+  Leave empty for Ctrl+Alt+Space"_; the trailing control is an `Input` with the
+  placeholder `ctrl+alt+space`, accepting the `+`-joined shortcut the app
+  parses into its canonical lowercase form.
+
+The tray icon responds to pointer input: a left click toggles the widget window
+— showing and focusing it when it is hidden, minimized or unfocused, and
+minimizing it when it is active — while the context menu offers **Help**,
+**Settings** and **Quit** in that order.
+
+A shortcut that cannot be registered (a conflict with another application or
+the system, or an unsupported session) or a draft that does not parse is shown
+as an `InfoNote` below the SYSTEM rows, naming the attempted shortcut and the
+cause. Save stays disabled while the draft shortcut is invalid.
 
 ## DO's and DON'Ts
 

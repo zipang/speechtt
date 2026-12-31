@@ -14,7 +14,7 @@ use speechtt_core::protocol::{
 use speechtt_core::settings::{DEFAULT_PROVIDER, Settings};
 use speechtt_ui::controller::{
     AppError, BackendFailure, Dialog, HelpTab, STORED_KEY_REVEAL_HINT, SessionController,
-    SettingsChange,
+    SettingsChange, SettingsTab,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -137,6 +137,9 @@ fn settings_saves_a_complete_draft_and_closes() {
             language_model: None,
             bun_executable: String::new(),
             api_key: Some("sk-dialog-test".to_string()),
+            start_in_tray: false,
+            tray_icon_theme: String::new(),
+            global_shortcut: String::new(),
         }
     );
     assert_eq!(controller.active_dialog(), None);
@@ -630,6 +633,52 @@ async fn the_dialog_commits_the_dictation_language(cx: &mut gpui_kit::TestAppCon
 
     cx.wait_for(dialog, std::time::Duration::from_millis(500), |_, cx| {
         view.read(cx).settings_draft().language.as_deref() == Some("fr")
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn the_dialog_commits_the_tray_icon_theme(cx: &mut gpui_kit::TestAppContext) {
+    let (main, view) = common::open_speechtt_window(cx);
+
+    cx.update_window(main.into(), |_, window, cx| {
+        view.update(cx, |app, cx| {
+            app.open_settings(window, cx);
+            app.set_settings_tab(SettingsTab::System, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let dialog = cx
+        .windows()
+        .into_iter()
+        .find(|window| window.window_id() != main.window_id())
+        .expect("Settings opened its own window");
+
+    cx.update_window(dialog, |_, window, cx| {
+        window.render_frame(cx);
+        window.within("field-settings-tray-icon").click("input", cx);
+        window.press("down", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+
+    cx.wait_for(dialog, std::time::Duration::from_millis(500), |_, cx| {
+        view.read(cx).settings_draft().tray_icon_theme == "light"
+    })
+    .await;
+
+    cx.update_window(dialog, |_, window, cx| {
+        window.render_frame(cx);
+        window.within("field-settings-tray-icon").click("input", cx);
+        window.press("up", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+
+    cx.wait_for(dialog, std::time::Duration::from_millis(500), |_, cx| {
+        view.read(cx).settings_draft().tray_icon_theme == "dark"
     })
     .await;
 }

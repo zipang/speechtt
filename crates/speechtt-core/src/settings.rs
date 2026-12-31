@@ -1,10 +1,12 @@
 //! Typed user settings and their on-disk JSON representation.
 //!
 //! [`Settings`] holds the active provider, one default model per take mode,
-//! per-provider API keys, the optional `bun` executable override and the window
-//! geometry. Shortcuts are not configurable:
-//! the commands live in [`crate::actions`] and their keys in the UI's binding
-//! table, so the persisted `shortcuts` map is read for migration only. API keys
+//! per-provider API keys, the optional `bun` executable override, the window
+//! geometry, `start_in_tray`, `tray_icon_theme` (empty or `dark` means
+//! [`TrayIconTheme::Dark`]) and the single configurable `global_shortcut`
+//! (empty means the default). The window-scoped commands live in
+//! [`crate::actions`] and their keys in the UI's binding table; the legacy
+//! `shortcuts` map is read for migration only and clears on normalize. API keys
 //! are [`SecretString`]s: they serialize for persistence but never appear in
 //! `Debug` output.
 //!
@@ -24,6 +26,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::hotkey::{DEFAULT_GLOBAL_SHORTCUT, GlobalShortcutSpec, HotkeyError};
 use crate::protocol::SecretString;
 
 /// Provider used until the user picks one.
@@ -92,6 +95,42 @@ impl WindowLayout {
     }
 }
 
+/// Which system-tray icon colour the user picked for their panel.
+///
+/// `Dark` pairs an off-white microphone with dark panels; `Light` pairs a dark
+/// microphone with light panels. It is shared by `speechtt-core` and the UI's
+/// tray renderer, and is stored as the lowercase string from [`Self::as_str`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TrayIconTheme {
+    /// Off-white microphone for dark panels; the default.
+    #[default]
+    Dark,
+    /// Dark microphone for light panels.
+    Light,
+}
+
+impl TrayIconTheme {
+    /// The canonical persisted value of the theme.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+
+    /// Parses a stored value, trimming and lowercasing it. An empty value is
+    /// the default, [`Self::Dark`]. Any other value returns `None`.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "dark" => Some(Self::Dark),
+            "light" => Some(Self::Light),
+            _ => None,
+        }
+    }
+}
+
 /// User settings, persisted as JSON.
 ///
 /// `deny_unknown_fields` turns stale or misspelled keys into a load error
@@ -138,6 +177,19 @@ pub struct Settings {
     pub shortcuts: BTreeMap<String, String>,
     /// Paste the finished transcript into the focused field automatically.
     pub auto_paste: bool,
+    /// Start resident in the system tray without opening the main window.
+    #[serde(default)]
+    pub start_in_tray: bool,
+    /// Panel colour the system-tray icon is drawn for: empty or `"dark"` for
+    /// the off-white microphone, `"light"` for the dark microphone.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tray_icon_theme: String,
+    /// System-wide dictation shortcut (for example `"ctrl+alt+space"`).
+    ///
+    /// Empty means [`DEFAULT_GLOBAL_SHORTCUT`]. Normalized to its canonical
+    /// lowercase `+`-joined form on save.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub global_shortcut: String,
     /// Last window size and position; `None` until the user moves or resizes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowLayout>,
@@ -156,6 +208,9 @@ impl Default for Settings {
             bun_executable: String::new(),
             shortcuts: BTreeMap::new(),
             auto_paste: true,
+            start_in_tray: false,
+            tray_icon_theme: String::new(),
+            global_shortcut: String::new(),
             window: None,
         }
     }
@@ -175,6 +230,9 @@ impl fmt::Debug for Settings {
             .field("bun_executable", &self.bun_executable)
             .field("shortcuts", &self.shortcuts)
             .field("auto_paste", &self.auto_paste)
+            .field("start_in_tray", &self.start_in_tray)
+            .field("tray_icon_theme", &self.tray_icon_theme)
+            .field("global_shortcut", &self.global_shortcut)
             .finish()
     }
 }
@@ -192,12 +250,30 @@ impl Settings {
         }
     }
 
-    /// Rewrites legacy ids, drops unusable window geometry, and clears the dead
-    /// shortcut map so the next save stops writing it.
+    /// Rewrites legacy ids, drops unusable window geometry, trims and
+    /// canonicalizes a valid `tray_icon_theme` (leaving invalid input trimmed
+    /// for validation to reject), trims and canonicalizes a valid
+    /// `global_shortcut` (leaving empty empty and invalid input trimmed for
+    /// validation to reject), and clears the dead shortcut map so the next save
+    /// stops writing it.
     pub fn normalize(&mut self) {
         self.normalize_provider_ids();
         self.normalize_window_layout();
         self.bun_executable = self.bun_executable.trim().to_owned();
+        let theme = self.tray_icon_theme.trim().to_ascii_lowercase();
+        self.tray_icon_theme = match TrayIconTheme::parse(&theme) {
+            Some(TrayIconTheme::Dark) if theme.is_empty() => String::new(),
+            Some(parsed) => parsed.as_str().to_owned(),
+            None => theme,
+        };
+        let shortcut = self.global_shortcut.trim();
+        self.global_shortcut = if shortcut.is_empty() {
+            String::new()
+        } else {
+            GlobalShortcutSpec::parse(shortcut)
+                .map(|spec| spec.canonical())
+                .unwrap_or_else(|_| shortcut.to_owned())
+        };
         self.shortcuts.clear();
     }
 
@@ -283,7 +359,9 @@ impl Settings {
     /// must start from a model of the right mode without asking the user again.
     /// The cleanup model and the dictation language are deliberately not
     /// required: a take starts without either, the wand stays disabled without a
-    /// cleanup model, and the transcriber keeps detecting the language.
+    /// cleanup model, and the transcriber keeps detecting the language. A
+    /// non-empty `global_shortcut` must parse as a shortcut; empty means the
+    /// default shortcut and is valid.
     ///
     /// # Errors
     ///
@@ -307,7 +385,45 @@ impl Settings {
             ));
         }
 
+        if !self.global_shortcut.trim().is_empty()
+            && GlobalShortcutSpec::parse(&self.global_shortcut).is_err()
+        {
+            return Err(SettingsError::Invalid(
+                "global_shortcut must be a valid shortcut, for example ctrl+alt+space".to_owned(),
+            ));
+        }
+
+        if !self.tray_icon_theme.trim().is_empty()
+            && TrayIconTheme::parse(&self.tray_icon_theme).is_none()
+        {
+            return Err(SettingsError::Invalid(
+                "tray_icon_theme must be dark or light".to_owned(),
+            ));
+        }
+
         Ok(())
+    }
+
+    /// The tray icon theme the app renders, defaulting to
+    /// [`TrayIconTheme::Dark`] for an empty or unrecognised value.
+    #[must_use]
+    pub fn effective_tray_icon_theme(&self) -> TrayIconTheme {
+        TrayIconTheme::parse(&self.tray_icon_theme).unwrap_or_default()
+    }
+
+    /// The global shortcut the app registers, or the default when the stored
+    /// value is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HotkeyError`] when the stored non-empty shortcut is invalid.
+    pub fn effective_global_shortcut(&self) -> Result<GlobalShortcutSpec, HotkeyError> {
+        let trimmed = self.global_shortcut.trim();
+        if trimmed.is_empty() {
+            GlobalShortcutSpec::parse(DEFAULT_GLOBAL_SHORTCUT)
+        } else {
+            GlobalShortcutSpec::parse(trimmed)
+        }
     }
 }
 
@@ -563,6 +679,9 @@ mod tests {
             bun_executable: String::new(),
             shortcuts: BTreeMap::new(),
             auto_paste: false,
+            start_in_tray: false,
+            tray_icon_theme: String::new(),
+            global_shortcut: String::new(),
             window: None,
         }
     }
@@ -1433,5 +1552,224 @@ mod tests {
         assert!(json.contains(&format!("\"vercel-ai-gateway\": \"{key}\"")));
         assert!(!json.contains("\"vercel\":"));
         assert_eq!(store.load().expect("reload").api_key("vercel"), Some(key));
+    }
+
+    // Tray and global shortcut settings ----------------------------------
+
+    #[test]
+    fn tray_and_shortcut_defaults_and_old_files_load_cleanly() {
+        let defaults = Settings::default();
+        assert!(!defaults.start_in_tray);
+        assert!(defaults.global_shortcut.is_empty());
+        assert_eq!(
+            defaults
+                .effective_global_shortcut()
+                .expect("default shortcut")
+                .canonical(),
+            "ctrl+alt+space"
+        );
+
+        let old: Settings = serde_json::from_str(
+            r#"{"provider":"vercel-ai-gateway","model_streaming":"m1","model_batch":"m2"}"#,
+        )
+        .expect("older settings load");
+        assert!(!old.start_in_tray);
+        assert!(old.global_shortcut.is_empty());
+    }
+
+    #[test]
+    fn tray_and_shortcut_round_trip_and_skip_empty_shortcut_on_save() {
+        let mut settings = sample_settings();
+        settings.start_in_tray = true;
+        settings.global_shortcut = "super+shift+f9".to_owned();
+        let json = serde_json::to_string(&settings).expect("serialize");
+        let restored: Settings = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(restored, settings);
+        assert!(json.contains(r#""start_in_tray":true"#));
+        assert!(json.contains(r#""global_shortcut":"super+shift+f9""#));
+
+        let mut empty = sample_settings();
+        empty.global_shortcut.clear();
+        let json = serde_json::to_string(&empty).expect("serialize");
+        assert!(!json.contains("global_shortcut"));
+    }
+
+    #[test]
+    fn normalize_trims_and_canonicalizes_a_valid_shortcut_and_keeps_invalid_input() {
+        let mut settings = sample_settings();
+        settings.global_shortcut = "  Alt + Ctrl + Space  ".to_owned();
+        settings.normalize();
+        assert_eq!(settings.global_shortcut, "ctrl+alt+space");
+
+        settings.global_shortcut = "  not-a-shortcut  ".to_owned();
+        settings.normalize();
+        assert_eq!(settings.global_shortcut, "not-a-shortcut");
+
+        settings.global_shortcut = "   ".to_owned();
+        settings.normalize();
+        assert!(settings.global_shortcut.is_empty());
+    }
+
+    #[test]
+    fn validate_rejects_invalid_shortcut_and_accepts_empty_or_valid() {
+        let mut invalid = sample_settings();
+        invalid.global_shortcut = "ctrl+alt".to_owned();
+        assert!(matches!(
+            invalid.validate(),
+            Err(SettingsError::Invalid(message)) if message.contains("global_shortcut")
+        ));
+
+        let mut valid = sample_settings();
+        valid.global_shortcut = "Ctrl+Shift+F9".to_owned();
+        assert!(valid.validate().is_ok());
+
+        let mut empty = sample_settings();
+        empty.global_shortcut.clear();
+        assert!(empty.validate().is_ok());
+    }
+
+    #[test]
+    fn effective_shortcut_returns_default_when_empty_and_error_when_invalid() {
+        let mut settings = sample_settings();
+        settings.global_shortcut = "  ".to_owned();
+        assert_eq!(
+            settings
+                .effective_global_shortcut()
+                .expect("default")
+                .canonical(),
+            DEFAULT_GLOBAL_SHORTCUT
+        );
+
+        settings.global_shortcut = "Ctrl+Alt+B".to_owned();
+        assert_eq!(
+            settings
+                .effective_global_shortcut()
+                .expect("valid")
+                .canonical(),
+            "ctrl+alt+b"
+        );
+
+        settings.global_shortcut = "space".to_owned();
+        assert!(settings.effective_global_shortcut().is_err());
+    }
+
+    #[test]
+    fn debug_output_names_the_tray_and_shortcut_fields() {
+        let mut settings = sample_settings();
+        settings.start_in_tray = true;
+        settings.tray_icon_theme = "light".to_owned();
+        settings.global_shortcut = "ctrl+alt+b".to_owned();
+        let debug = format!("{settings:?}");
+        assert!(debug.contains("start_in_tray: true"));
+        assert!(debug.contains("tray_icon_theme: \"light\""));
+        assert!(debug.contains("global_shortcut: \"ctrl+alt+b\""));
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("sk-live-secret-123456"));
+    }
+
+    // System tray icon theme ---------------------------------------------
+
+    #[test]
+    fn tray_icon_theme_enum_round_trips_and_debugs() {
+        assert_eq!(TrayIconTheme::default(), TrayIconTheme::Dark);
+        assert_eq!(TrayIconTheme::Dark.as_str(), "dark");
+        assert_eq!(TrayIconTheme::Light.as_str(), "light");
+        assert_eq!(TrayIconTheme::parse("  LIGHT "), Some(TrayIconTheme::Light));
+        assert_eq!(TrayIconTheme::parse("dark"), Some(TrayIconTheme::Dark));
+        assert_eq!(TrayIconTheme::parse(""), Some(TrayIconTheme::Dark));
+        assert_eq!(TrayIconTheme::parse("other"), None);
+        assert_eq!(format!("{:?}", TrayIconTheme::Light), "Light");
+        assert_eq!(format!("{:?}", TrayIconTheme::Dark), "Dark");
+    }
+
+    #[test]
+    fn tray_icon_theme_defaults_to_empty_and_resolves_to_dark() {
+        let settings = Settings::default();
+
+        assert!(settings.tray_icon_theme.is_empty());
+        assert_eq!(settings.effective_tray_icon_theme(), TrayIconTheme::Dark);
+
+        let older: Settings =
+            serde_json::from_str(r#"{"provider":"vercel-ai-gateway"}"#).expect("old file loads");
+        assert!(older.tray_icon_theme.is_empty());
+        assert_eq!(older.effective_tray_icon_theme(), TrayIconTheme::Dark);
+    }
+
+    #[test]
+    fn tray_icon_theme_round_trips_under_its_snake_case_key() {
+        let dir = TempDir::new("tray-icon-theme");
+        let store = JsonFileStore::new(dir.join("settings.json"));
+        let settings = Settings {
+            tray_icon_theme: "light".to_owned(),
+            ..sample_settings()
+        };
+
+        store.save(&settings).expect("save settings");
+        let json = fs::read_to_string(store.path()).expect("read saved settings");
+        assert!(json.contains(r#""tray_icon_theme": "light""#), "{json}");
+        let loaded = store.load().expect("load settings");
+        assert_eq!(loaded.tray_icon_theme, "light");
+        assert_eq!(loaded.effective_tray_icon_theme(), TrayIconTheme::Light);
+        assert_eq!(loaded, settings);
+    }
+
+    #[test]
+    fn an_empty_tray_icon_theme_is_omitted_from_the_saved_file() {
+        let json = serde_json::to_string(&Settings::default()).expect("serialize settings");
+
+        assert!(!json.contains("tray_icon_theme"), "{json}");
+    }
+
+    #[test]
+    fn normalize_trims_and_canonicalizes_a_valid_tray_icon_theme() {
+        for (raw, expected) in [
+            ("  LIGHT ", "light"),
+            ("Dark", "dark"),
+            ("", ""),
+            ("   ", ""),
+            ("bogus", "bogus"),
+        ] {
+            let mut settings = Settings {
+                tray_icon_theme: raw.to_owned(),
+                ..sample_settings()
+            };
+
+            settings.normalize();
+
+            assert_eq!(settings.tray_icon_theme, expected, "raw {raw:?}");
+        }
+    }
+
+    #[test]
+    fn validate_accepts_empty_dark_and_light_and_rejects_other_themes() {
+        for accepted in ["", "dark", " Dark ", "light", "LIGHT"] {
+            let settings = Settings {
+                tray_icon_theme: accepted.to_owned(),
+                ..sample_settings()
+            };
+            assert!(settings.validate().is_ok(), "accepted {accepted:?}");
+        }
+
+        let invalid = Settings {
+            tray_icon_theme: "midnight".to_owned(),
+            ..sample_settings()
+        };
+        assert!(matches!(
+            invalid.validate(),
+            Err(SettingsError::Invalid(message)) if message.contains("tray_icon_theme")
+        ));
+    }
+
+    #[test]
+    fn effective_tray_icon_theme_uses_the_parsed_value_or_dark() {
+        let mut settings = sample_settings();
+        settings.tray_icon_theme = "light".to_owned();
+        assert_eq!(settings.effective_tray_icon_theme(), TrayIconTheme::Light);
+
+        settings.tray_icon_theme = "dark".to_owned();
+        assert_eq!(settings.effective_tray_icon_theme(), TrayIconTheme::Dark);
+
+        settings.tray_icon_theme = "unexpected".to_owned();
+        assert_eq!(settings.effective_tray_icon_theme(), TrayIconTheme::Dark);
     }
 }

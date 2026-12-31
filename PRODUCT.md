@@ -69,11 +69,24 @@ one of its dialogs — holds focus.
       avoidable).
     - Choose default model per provider (e.g.
       `mistral/voxtral-mini-transcribe-3`, `spacexai/grok-stt`).
+    - Configure **Start in system tray** and the **Global shortcut** on the
+      SYSTEM tab.
     - Remote providers/models are only listed/enabled when their required
       environment variable or stored key is present (e.g.
       `VERCEL_AI_GATEWAY_API_KEY`).
+- **Daemon / tray mode** (opt-in via `--tray`, `--daemon`, or **Start in system
+  tray**): stays resident in the system tray with no visible widget window,
+  starts and stops live dictation from the global shortcut, pastes the result
+  into the focused application and restores the previous plain-text clipboard.
+  Left-clicking the tray icon toggles the widget window — showing and focusing
+  it when it is hidden or minimized, and minimizing it when it is active — and
+  the context menu offers Help, Settings and Quit. Closing the widget window
+  tucks it away instead of quitting. Global shortcuts and synthetic paste need
+  an X11 session on Linux; a pure Wayland session cannot provide either.
 
 ### 3.3 Keyboard shortcuts
+
+The default widget bindings are **window-scoped and state-scoped**:
 
 | Action                           | Shortcut |
 | -------------------------------- | -------- |
@@ -83,23 +96,32 @@ one of its dialogs — holds focus.
 | Open Help                        | `F1`     |
 | Open Settings                    | `F2`     |
 
-Shortcuts are **window-scoped and state-scoped**: a command runs only while the
-SpeechTT window, or one of its Help/Settings dialogs, holds focus, and only in
-the state where it can act. **Space** and **Enter** are bound on the live take
-screen alone, **Ctrl+S** on a finished transcript alone, **F1**/**F2** in the
-widget window and its dialogs. A keystroke that matches but could not act would
-be a keystroke taken from a button, a toggle or a text field, so the keymap
-knows the session state and not merely the window.
+A command runs only while the SpeechTT window, or one of its Help/Settings
+dialogs, holds focus, and only in the state where it can act. **Space** and
+**Enter** are bound on the live take screen alone, **Ctrl+S** on a finished
+transcript alone, **F1**/**F2** in the widget window and its dialogs. A keystroke
+that matches but could not act would be a keystroke taken from a button, a
+toggle or a text field, so the keymap knows the session state and not merely the
+window.
 
-The widget never takes a key from another application, so a global `Space`
-cannot break typing elsewhere and a global `Ctrl+S` cannot steal Save from
-another editor. Dictation therefore starts and stops from the widget itself; no
-command reaches it from another window.
+This window-scoped set is fixed — there is no rebinding and no shortcut row in
+Settings — and the Help dialog's Shortcuts tab is generated from the same table
+that registers the bindings, so the two cannot disagree. `Ctrl+S` is `Cmd+S` on
+macOS; every other key is the same on every platform.
 
-The set is fixed — there is no rebinding and no shortcut row in Settings — and
-the Help dialog's Shortcuts tab is generated from the same table that registers
-the bindings, so the two cannot disagree. `Ctrl+S` is `Cmd+S` on macOS; every
-other key is the same on every platform.
+**Opt-in daemon / tray mode** adds one system-wide dictation shortcut, separate
+from the window-scoped bindings. The app starts in tray mode when launched with
+`--tray` or `--daemon`, or when the persisted **Start in system tray** setting is
+enabled. Pressing the global shortcut starts live dictation without focusing the
+widget; pressing it again stops the take, waits for the final transcript, pastes
+it into the focused field of the active application, and restores the previous
+plain-text clipboard value. The shortcut defaults to `Ctrl+Alt+Space`; the
+**Global shortcut** field on the Settings SYSTEM tab overrides it, with an empty
+value meaning the default. It is the only configurable global shortcut and the
+only keystroke SpeechTT takes while another application has focus.
+
+Windows, dialogs and the widget itself keep the normal behaviour when tray mode
+is off: the app opens its window and quits when that window closes.
 
 ### 3.4 Non-functional requirements
 
@@ -468,11 +490,13 @@ Paused`; `Stop` returns the finished session to the caller and resets
 
 ## 7. Open questions / future scope
 
-- **UI ↔ core topology — DECIDED: single process.** Core (audio, the keyboard
-  command vocabulary, clipboard, save, settings, transcript buffer) and the
-  gpui-kit UI live in one Rust program and talk directly. We never wanted a
-  background daemon; if a command must later act while the widget is not
-  focused, that is a new requirement to be scoped.
+- **UI ↔ core topology — DECIDED: single process, with an opt-in tray mode.**
+  Core (audio, the keyboard command vocabulary, clipboard, save, settings,
+  transcript buffer) and the gpui-kit UI live in one Rust program and talk
+  directly. A launch is windowed by default; `--tray` / `--daemon` or the
+  **Start in system tray** setting keeps the same process resident in the tray
+  without a visible main window, driven by one configurable global dictation
+  shortcut. There is no separate daemon binary or service installation.
 - **Rust ↔ TypeScript/Bun STT bridge — DECIDED: child process over `stdin`/`stdout` NDJSON (`tickets/done/T0002-rust-duplex-bridge.md`, `tickets/done/T0003-bun-stt-worker.md`).**
     - `speechtt-core` spawns `bun run src/stt/worker.ts` (assuming `bun` is
       pre-installed; no compiled JS binary needed) with piped `stdin`/`stdout`.

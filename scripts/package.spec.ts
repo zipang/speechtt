@@ -275,24 +275,48 @@ describe("AppRun and desktop entry", () => {
 	});
 
 	test("the desktop entry matches the icon and executable names", () => {
-		expect(desktopEntryLinux()).toBe(
+		expect(desktopEntryLinux("0.5.0")).toBe(
 			[
 				"[Desktop Entry]",
 				"Type=Application",
+				"Version=1.0",
+				"X-AppVersion=0.5.0",
 				"Name=SpeechTT",
 				"Comment=Floating speech-to-text widget",
 				"Exec=speechtt-ui",
 				"Icon=speechtt",
 				"Terminal=false",
 				"Categories=AudioVideo;Audio;Utility;",
+				"StartupWMClass=speechtt",
+				"Actions=Daemon;",
+				"",
+				"[Desktop Action Daemon]",
+				"Name=Start in tray",
+				"Exec=speechtt-ui --tray",
 				""
 			].join("\n")
 		);
 	});
+
+	test("the desktop entry separates the spec version from the app version", () => {
+		const entry = desktopEntryLinux("1.6.0");
+		expect(entry).toContain("Version=1.0\n");
+		expect(entry).toContain("X-AppVersion=1.6.0\n");
+		expect(entry).not.toMatch(/^Version=1\.6\.0$/m);
+		expect(entry).toMatch(/^Version=1\.0$/m);
+	});
+
+	test("the desktop entry exposes the tray launch mode as a desktop action", () => {
+		const entry = desktopEntryLinux("0.5.0");
+		expect(entry).toContain("Actions=Daemon;");
+		expect(entry).toContain("[Desktop Action Daemon]");
+		expect(entry).toContain("Exec=speechtt-ui --tray");
+		expect(entry).toContain("StartupWMClass=speechtt");
+	});
 });
 
 describe("stagePlanLinux", () => {
-	const plan = stagePlanLinux();
+	const plan = stagePlanLinux("0.5.0");
 
 	test("stages exactly the AppDir tree of the contract", () => {
 		expect(plan.appDir).toBe("dist/SpeechTT.AppDir");
@@ -332,7 +356,7 @@ describe("stagePlanLinux", () => {
 		});
 
 		const desktops = plan.files.filter(
-			(file) => file.kind === "generated" && file.contents === desktopEntryLinux()
+			(file) => file.kind === "generated" && file.contents === desktopEntryLinux("0.5.0")
 		);
 		expect(desktops.map((file) => file.path)).toEqual([
 			"speechtt.desktop",
@@ -395,12 +419,7 @@ describe("release commit builders", () => {
 	});
 
 	test("commits with the repository subject convention and the released number", () => {
-		expect(releaseCommitArgs("0.5.2")).toEqual([
-			"git",
-			"commit",
-			"-m",
-			"🔖 release: 0.5.2"
-		]);
+		expect(releaseCommitArgs("0.5.2")).toEqual(["git", "commit", "-m", "🔖 release: 0.5.2"]);
 	});
 
 	test("pushes the commit the tag will point at", () => {
@@ -587,6 +606,7 @@ function harness(
 		packageJson?: string;
 		exists?: (path: string) => boolean;
 		bundle?: string;
+		binaryNeedle?: (path: string, needle: string) => boolean;
 		digest?: string;
 		onExec?: (argv: readonly string[]) => void;
 		exitCode?: (argv: readonly string[]) => number;
@@ -674,6 +694,11 @@ function harness(
 					path === "Cargo.lock" ||
 					path === "package.json" ||
 					files.has(path),
+		hasBinaryNeedle:
+			options.binaryNeedle ??
+			((path, needle) =>
+				path === "target/release/speechtt-ui" &&
+				needle === `SPEECHTT V${manifestVersion(state.manifest)}`),
 		readFile: (path) => {
 			if (path === "Cargo.toml") return state.manifest;
 			if (path === "Cargo.lock") return state.lockfile;
@@ -1082,8 +1107,7 @@ describe("runCli --release", () => {
 	test("a failed commit stops before publishing and says what to do", async () => {
 		const fake = harness({
 			exitCode: (argv) => (argv[0] === "git" && argv[1] === "commit" ? 1 : 0),
-			stderr: (argv) =>
-				argv[0] === "git" && argv[1] === "commit" ? "nothing to commit" : ""
+			stderr: (argv) => (argv[0] === "git" && argv[1] === "commit" ? "nothing to commit" : "")
 		});
 
 		expect(await runCli(["--release"], fake.deps)).toBe(1);
@@ -1145,7 +1169,7 @@ describe("runCli --release", () => {
 		expect(await runCli(["--dry-run", "--release"], fake.deps)).toBe(0);
 
 		expect(fake.stdout).toContain("git add Cargo.toml Cargo.lock package.json");
-		expect(fake.stdout).toContain("git commit -m \"🔖 release: 0.5.1\"");
+		expect(fake.stdout).toContain('git commit -m "🔖 release: 0.5.1"');
 		expect(fake.stdout).toContain("git push");
 		expect(fake.stdout).toContain(releaseCommand("0.5.1", "x86_64"));
 		// Nothing is executed on a projection.
@@ -1552,6 +1576,67 @@ describe("runCli full run", () => {
 		});
 
 		expect(await runCli([], fake.deps)).toBe(0);
+	});
+});
+
+describe("runCli binary version check", () => {
+	const noBuildExists = (path: string) =>
+		path === "target/release/speechtt-ui" ||
+		path === "dist/worker.js" ||
+		path === "dist/tools/appimagetool-x86_64.AppImage";
+
+	test("accepts a binary embedding the expected version label", async () => {
+		const checks: { path: string; needle: string }[] = [];
+		const fake = harness({
+			binaryNeedle: (path, needle) => {
+				checks.push({ path, needle });
+				return path === "target/release/speechtt-ui" && needle === "SPEECHTT V0.5.1";
+			}
+		});
+
+		expect(await runCli([], fake.deps)).toBe(0);
+		expect(checks).toEqual([{ path: "target/release/speechtt-ui", needle: "SPEECHTT V0.5.1" }]);
+	});
+
+	test("fails with exit 1 when the built binary does not embed the version", async () => {
+		const fake = harness({ binaryNeedle: () => false });
+
+		const code = await runCli([], fake.deps);
+
+		expect(code).toBe(1);
+		expect(lineMatches(fake.stderr, /^package: .*does not embed `SPEECHTT V0\.5\.1`/)).toBe(
+			true
+		);
+		expect(fake.copied).toEqual([]);
+		expect(fake.written.filter((file) => file.path.endsWith(".sha256"))).toEqual([]);
+		// The failed build rolls the bump back so a retry does not advance twice.
+		expect(fake.manifest).toBe(MANIFEST);
+	});
+
+	test("--no-build fails with exit 1 when the reused binary is stale", async () => {
+		const fake = harness({
+			exists: noBuildExists,
+			binaryNeedle: () => false
+		});
+
+		const code = await runCli(["--no-build"], fake.deps);
+
+		expect(code).toBe(1);
+		expect(lineMatches(fake.stderr, /^package: .*does not embed `SPEECHTT V0\.5\.0`/)).toBe(
+			true
+		);
+		expect(fake.copied).toEqual([]);
+		expect(fake.written.filter((file) => file.path.endsWith(".sha256"))).toEqual([]);
+	});
+
+	test("--no-build accepts a reused binary carrying the current version", async () => {
+		const fake = harness({
+			exists: noBuildExists,
+			binaryNeedle: (path, needle) =>
+				path === "target/release/speechtt-ui" && needle === "SPEECHTT V0.5.0"
+		});
+
+		expect(await runCli(["--no-build"], fake.deps)).toBe(0);
 	});
 });
 

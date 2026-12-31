@@ -1653,6 +1653,9 @@ fn saving_settings_keeps_the_remembered_geometry(cx: &mut gpui_kit::TestAppConte
                 language_model: None,
                 bun_executable: String::new(),
                 api_key: Some("sk-rotated".to_string()),
+                start_in_tray: false,
+                tray_icon_theme: String::new(),
+                global_shortcut: String::new(),
             });
         });
     });

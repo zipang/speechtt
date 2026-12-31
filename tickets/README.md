@@ -133,6 +133,7 @@ Decisions, deviations, verification output.
 | [T0043](done/T0043-dialogs-are-windows-not-views.md)            | Dialogs are their own windows, not views of the widget                          | Rust UI + design-system gate                              |
 | [T0044](done/T0044-paste-and-restore-clipboard.md)              | Paste with clipboard save and restore                                           | Rust core                                                 |
 | [T0045](done/T0045-global-hotkey-service.md)                    | Global shortcut parsing and cross-platform hotkey backend                       | Rust core                                                 |
+| [T0046](done/T0046-daemon-tray-mode-and-global-dictation.md)    | Daemon / system-tray mode and global hotkey dictation                           | Cross-cutting (core + UI + design + docs)                 |
 
 ### In Progress
 
@@ -144,17 +145,17 @@ _(none)_
 
 ### Planned
 
-| Ticket                                                          | Title                                                 | Track                                             | Depends on   |
-| --------------------------------------------------------------- | ----------------------------------------------------- | ------------------------------------------------- | ------------ |
-| [T0032](planned/T0032-language-reach-honesty.md)                | Say honestly what the dictation language can reach    | Cross-cutting (worker → core → UI)                | T0030        |
-| [T0039](planned/T0039-macos-windows-artifacts.md)               | macOS and Windows artifacts                           | Tooling (TypeScript/Bun) + cross-cutting platform | T0038        |
-| [T0046](planned/T0046-daemon-tray-mode-and-global-dictation.md) | Daemon / system-tray mode and global hotkey dictation | Cross-cutting (core + UI + design + docs)         | T0044, T0045 |
+| Ticket                                                   | Title                                                         | Track                                             | Depends on |
+| -------------------------------------------------------- | ------------------------------------------------------------- | ------------------------------------------------- | ---------- |
+| [T0032](planned/T0032-language-reach-honesty.md)         | Say honestly what the dictation language can reach            | Cross-cutting (worker → core → UI)                | T0030      |
+| [T0039](planned/T0039-macos-windows-artifacts.md)        | macOS and Windows artifacts                                   | Tooling (TypeScript/Bun) + cross-cutting platform | T0038      |
+| [T0047](planned/T0047-remove-brittle-ui-detail-tests.md) | Remove brittle UI-detail and wording assertions from UI tests | Rust UI (test suite hygiene)                      | —          |
+| [T0048](planned/T0048-hotkey-module-header-callers.md)   | Update the hotkey module header to name its real callers      | Rust core (documentation)                         | —          |
 
 **T0039 is blocked**: its contract §10 lists four decisions (signing, build
 machines, bundle identity, macOS architectures) that the CEO must answer before
 T39.1 starts.
 
-**T0046 UI step is gated on design approval**: its Settings rows (`Start in
-system tray` toggle and `Global shortcut` input) require CEO/Designer approval
-in `DESIGN.md` before UI dialog code lands. **T0044** and **T0045** are done,
-so **T0046** is now unblocked on the core side.
+**T0046 is done**: tabbed Settings, tray mode, global hotkey dictation,
+paste-and-restore, tray icon themes/controls and packaging improvements are
+validated and released with 1.6.0.

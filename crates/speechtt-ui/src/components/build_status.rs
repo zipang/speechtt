@@ -15,6 +15,15 @@ use crate::components::{Label, StatusDot};
 use crate::controller::ConnectionState;
 use crate::tokens::color;
 
+/// The compiled version label, kept as one contiguous string literal in the
+/// binary.
+///
+/// `#[used]` stops the optimiser splitting the literal into instruction
+/// immediates, and the release packaging script greps the binary for this exact
+/// `SPEECHTT V<version>` text to verify the build matches the artifact name.
+#[used]
+static VERSION_LABEL: &str = concat!("SPEECHTT V", env!("CARGO_PKG_VERSION"));
+
 /// Version and gateway state, as a dialog footer's leading slot draws them.
 #[derive(IntoElement)]
 pub struct BuildStatus {
@@ -29,9 +38,12 @@ impl BuildStatus {
 
     /// The version text: the value compiled into the binary, never a literal
     /// kept beside it.
+    ///
+    /// Built from [`VERSION_LABEL`] so the release packaging check can find
+    /// `SPEECHTT V<version>` verbatim in the binary.
     #[must_use]
     pub fn version_label() -> String {
-        format!("SPEECHTT V{}", env!("CARGO_PKG_VERSION"))
+        VERSION_LABEL.to_owned()
     }
 
     /// What the line claims about the gateway for a connection state.

@@ -16,7 +16,8 @@
 //!
 //! # Who uses this
 //!
-//! `lib.rs::run` opens the widget window with [`SpeechTtApp::new`], the headless
+//! `lib.rs::run` opens the widget window with [`SpeechTtApp::new`] for a normal
+//! launch or [`SpeechTtApp::new_tray`] for a tray-mode launch; the headless
 //! fixtures build the same view through [`SpeechTtApp::with_services`], and
 //! every screen under [`crate::views`] reads it through the query and command
 //! methods below. The transcript's context menu
@@ -73,12 +74,17 @@ use speechtt_core::backend::{
     which_on_path,
 };
 use speechtt_core::fft::SpectrumAnalyzer;
+use speechtt_core::hotkey::{
+    DEFAULT_GLOBAL_SHORTCUT, GlobalHotkeyBackend, GlobalShortcutSpec, SystemGlobalHotkey,
+};
 use speechtt_core::output::clipboard::{ClipboardSink, SystemClipboard};
 use speechtt_core::output::file::{FileOpener, SystemOpener, suggested_transcript_name};
 use speechtt_core::output::paste::{PasteSink, SystemPaste};
 use speechtt_core::protocol::{SttEvent, TranscriptionMode};
 use speechtt_core::session::{SessionField, SessionState};
-use speechtt_core::settings::{JsonFileStore, Settings, SettingsStore, WindowLayout};
+use speechtt_core::settings::{
+    JsonFileStore, Settings, SettingsStore, TrayIconTheme, WindowLayout,
+};
 
 use crate::components::{
     AppHeader, IconButton, Label, LiveModelField, ModelOption, ProviderOption, Ripple, RippleRing,
@@ -86,12 +92,14 @@ use crate::components::{
 };
 use crate::controller::{
     AppError, BackendFailure, CleanStatus, CleanToggle, Clock, ConnectionState, Dialog,
-    ErrorAction, FinishedTake, HelpTab, SAMPLE_RATE, SessionController, SessionMode,
-    SettingsChange, SettingsDraft, StartupSettingsAction, SystemClock, ViewState,
+    ErrorAction, FinishedTake, HelpTab, HotkeyIntent, SAMPLE_RATE, SessionController, SessionMode,
+    SettingsChange, SettingsDraft, SettingsTab, StartupSettingsAction, SystemClock, ViewState,
+    hotkey_error_note,
 };
 use crate::dialogs;
 use crate::dialogs::{DIALOG_WIDTH, DialogWindow, HELP_DIALOG_HEIGHT, SETTINGS_DIALOG_HEIGHT};
 use crate::tokens::color;
+use crate::tray::{TrayAction, TrayBackend, TrayStatus, WidgetToggle, toggle_for};
 use crate::views;
 
 /// Application title shown in the header strip.
@@ -266,9 +274,12 @@ pub struct SpeechTtApp {
     ripple: Option<Ripple>,
     ripple_seq: u64,
     settings_api_key: Entity<InputState>,
-    /// The Settings dialog's `Bun path` field. Its value mirrors
-    /// [`SettingsDraft::bun_executable`].
+    /// The Bun runtime override field state, mirrored with
+    /// [`SettingsDraft::bun_executable`]. The Settings dialog draws no row for
+    /// it; the setting persists and the recovery draft still carries it.
     settings_bun_path: Entity<InputState>,
+    /// The Settings System tab's global shortcut field.
+    settings_global_shortcut: Entity<InputState>,
     settings_key_revealed: bool,
     /// The provider and model dropdowns of the Session setup form.
     draft_selects: SelectFields,
@@ -317,6 +328,21 @@ pub struct SpeechTtApp {
     /// Scroll position of the live caption well. Owned by the view so the
     /// well's follow rule survives every repaint of the take screen.
     caption_scroll: ScrollHandle,
+    /// System-tray backend; present in tray mode and in tests that inject one.
+    tray: Option<Box<dyn TrayBackend>>,
+    /// Global-shortcut backend; present in tray mode and in tests that inject
+    /// one.
+    hotkey: Option<Box<dyn GlobalHotkeyBackend>>,
+    /// Shared with the window-close handler, which cannot borrow this entity.
+    tray_active: Rc<Cell<bool>>,
+    tray_status: TrayStatus,
+    /// Panel theme the tray icon is rendered for; mirrors the last saved
+    /// setting so tests can observe it without a desktop tray.
+    tray_icon_theme: TrayIconTheme,
+    /// Whether a tray Quit action requested application quit. Test surface.
+    quit_requested: bool,
+    /// Tray and hotkey polling pump; dropped with the view.
+    _tray_task: Option<Task<()>>,
 }
 
 impl SpeechTtApp {
@@ -329,6 +355,20 @@ impl SpeechTtApp {
     /// Settings can name it, and the dialog opens by itself when the widget
     /// cannot work without it.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with_mode(window, cx, false)
+    }
+
+    /// Production composition root for a tray-mode launch.
+    ///
+    /// Same services as [`Self::new`], plus the system tray and the system
+    /// global shortcut. The startup self-check does not open Settings: a
+    /// tray-mode launch stays resident until the user asks for the widget or
+    /// presses the shortcut.
+    pub fn new_tray(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with_mode(window, cx, true)
+    }
+
+    fn new_with_mode(window: &mut Window, cx: &mut Context<Self>, tray_mode: bool) -> Self {
         let factory: AudioFactory =
             Box::new(|| Ok(Box::new(CpalAudioSource::open_default()?) as Box<dyn AudioSource>));
         // The composition root swaps this stand-in for a real worker once the
@@ -354,11 +394,22 @@ impl SpeechTtApp {
             // stand-in's closed channel would report a second, less specific
             // failure over the recorded one.
             false,
+            tray_mode,
             window,
             cx,
         );
-        app.attach_backend_on_startup(cx);
-        app.open_settings_if_startup_requires(window, cx);
+        if tray_mode {
+            match crate::tray::SystemTray::new(TrayStatus::Idle, app.tray_icon_theme) {
+                Ok(tray) => app.tray = Some(Box::new(tray)),
+                Err(reason) => crate::diagnostics::log_tray_warning(&reason),
+            }
+            app.hotkey = Some(Box::new(SystemGlobalHotkey::default()));
+            app.attach_backend_on_startup(cx);
+            app.activate_tray_mode(cx);
+        } else {
+            app.attach_backend_on_startup(cx);
+            app.open_settings_if_startup_requires(window, cx);
+        }
         app
     }
 
@@ -368,7 +419,7 @@ impl SpeechTtApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::with_services_and_factory(services, None, true, window, cx)
+        Self::with_services_and_factory(services, None, true, false, window, cx)
     }
 
     /// Replaces the process-spawning half of the backend seam.
@@ -391,6 +442,7 @@ impl SpeechTtApp {
         services: AppServices,
         audio_factory: Option<AudioFactory>,
         start_events: bool,
+        tray_mode: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -418,6 +470,25 @@ impl SpeechTtApp {
                     cx.notify();
                 }
             });
+
+        let settings_global_shortcut =
+            cx.new(|cx| InputState::new(window, cx).placeholder("ctrl+alt+space"));
+        let global_shortcut_subscription = cx.subscribe(
+            &settings_global_shortcut,
+            |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let value = input.read(cx).value().to_string();
+                    // Seeding the field when Settings opens emits a change for
+                    // the value the draft already holds; only a user edit may
+                    // clear a conflict note from registration.
+                    if this.controller.settings_draft().global_shortcut != value {
+                        this.controller.set_settings_global_shortcut(value);
+                        this.controller.clear_hotkey_error();
+                        cx.notify();
+                    }
+                }
+            },
+        );
 
         let draft_selects = SelectFields::new(window, cx);
         let provider_subscription = cx.subscribe(
@@ -463,6 +534,21 @@ impl SpeechTtApp {
             }
         });
 
+        let tray_active = Rc::new(Cell::new(tray_mode));
+        let close_tray_active = Rc::clone(&tray_active);
+        window.on_window_should_close(cx, move |window, _cx| {
+            if window_should_close(close_tray_active.get()) {
+                return true;
+            }
+            // Tray mode keeps the process resident: closing the widget window
+            // tucks it away instead of letting the last window end the process
+            // (`QuitMode::Explicit`).
+            if window.is_minimizable() {
+                window.minimize_window();
+            }
+            false
+        });
+
         let (stored_settings, settings_error) = match services.settings.load() {
             Ok(settings) => (settings, None),
             Err(error) => (Settings::default(), Some(error)),
@@ -472,6 +558,7 @@ impl SpeechTtApp {
         // Persisted settings always reach the controller: the New Session
         // form and `Start` both read the provider/model/key from here.
         controller.apply_settings(stored_settings.clone());
+        let tray_icon_theme = stored_settings.effective_tray_icon_theme();
 
         let mut app = Self {
             focus: cx.focus_handle(),
@@ -481,6 +568,7 @@ impl SpeechTtApp {
             ripple_seq: 0,
             settings_api_key,
             settings_bun_path,
+            settings_global_shortcut,
             settings_key_revealed: false,
             draft_selects,
             live_model_field,
@@ -490,6 +578,7 @@ impl SpeechTtApp {
             _subscriptions: vec![
                 settings_subscription,
                 bun_path_subscription,
+                global_shortcut_subscription,
                 provider_subscription,
                 model_subscription,
                 live_model_subscription,
@@ -517,6 +606,13 @@ impl SpeechTtApp {
             stored_settings,
             pending_window_layout: None,
             caption_scroll: ScrollHandle::new(),
+            tray: None,
+            hotkey: None,
+            tray_active,
+            tray_status: TrayStatus::Idle,
+            tray_icon_theme,
+            quit_requested: false,
+            _tray_task: None,
         };
 
         if let Some(error) = settings_error {
@@ -666,6 +762,67 @@ impl SpeechTtApp {
         self.controller.settings_draft()
     }
 
+    /// Page shown by the Settings dialog.
+    pub fn settings_tab(&self) -> SettingsTab {
+        self.controller.settings_tab()
+    }
+
+    /// Switches the Settings dialog page.
+    pub fn set_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        self.controller.set_settings_tab(tab);
+        cx.notify();
+    }
+
+    pub(crate) fn settings_global_shortcut_input(&self) -> &Entity<InputState> {
+        &self.settings_global_shortcut
+    }
+
+    /// The note the Settings System tab draws for a shortcut conflict or
+    /// validation failure, if any.
+    pub fn settings_hotkey_note(&self) -> Option<String> {
+        self.controller.settings_hotkey_note()
+    }
+
+    /// The current tray status.
+    pub fn tray_status(&self) -> TrayStatus {
+        self.tray_status
+    }
+
+    /// The tray icon theme the app currently renders.
+    pub fn tray_icon_theme(&self) -> TrayIconTheme {
+        self.tray_icon_theme
+    }
+
+    /// Whether the app is running in tray mode.
+    pub fn tray_active(&self) -> bool {
+        self.tray_active.get()
+    }
+
+    /// Whether the widget window is allowed to close.
+    ///
+    /// Tray mode refuses the close so the window tucks away and the process
+    /// stays resident; a normal launch lets its window close.
+    #[must_use]
+    pub fn allows_window_close(&self) -> bool {
+        window_should_close(self.tray_active.get())
+    }
+
+    /// Whether a tray `Quit` action has requested application quit.
+    #[must_use]
+    pub fn quit_requested(&self) -> bool {
+        self.quit_requested
+    }
+
+    /// Injects the tray backend (test seam).
+    pub fn set_tray_backend(&mut self, tray: Box<dyn TrayBackend>) {
+        self.tray = Some(tray);
+    }
+
+    /// Injects the global-hotkey backend (test seam).
+    pub fn set_hotkey_backend(&mut self, hotkey: Box<dyn GlobalHotkeyBackend>) {
+        self.hotkey = Some(hotkey);
+    }
+
     /// The gateway reading both dialog footers draw; see
     /// [`SessionController::gateway_state`].
     pub fn gateway_state(&self) -> ConnectionState {
@@ -737,11 +894,6 @@ impl SpeechTtApp {
 
     pub(crate) fn settings_api_key_input(&self) -> &Entity<InputState> {
         &self.settings_api_key
-    }
-
-    /// The `Bun path` field of the Settings dialog.
-    pub(crate) fn settings_bun_path_input(&self) -> &Entity<InputState> {
-        &self.settings_bun_path
     }
 
     pub fn settings_key_revealed(&self) -> bool {
@@ -1036,9 +1188,24 @@ impl SpeechTtApp {
         if !self.controller.take_auto_paste_request() {
             return;
         }
+        if self.controller.paste_and_restore_requested() {
+            let outcome = self.controller.paste_and_restore_finished_take(
+                &mut *self.clipboard,
+                &mut *self.paste,
+                std::thread::sleep,
+            );
+            let status = if matches!(outcome, Some(Ok(_))) {
+                TrayStatus::Idle
+            } else {
+                TrayStatus::Error
+            };
+            self.set_tray_status(status);
+            return;
+        }
         let _ = self
             .controller
             .auto_paste_after_finish(&mut *self.clipboard, &mut *self.paste);
+        self.set_tray_status(TrayStatus::Idle);
     }
 
     /// Whether a capture thread is running (test surface for device release).
@@ -1369,7 +1536,7 @@ impl SpeechTtApp {
         if !self.controller.catalogue_loaded() {
             // No catalogue can validate the stored ids, and none may arrive
             // while the backend is down; show the persisted values so the
-            // `Bun path` correction is savable.
+            // recovery draft stays savable.
             self.controller.open_settings_from_stored();
         } else if streaming.trim().is_empty() && batch.trim().is_empty() {
             self.controller.open_settings();
@@ -1397,6 +1564,9 @@ impl SpeechTtApp {
         let bun_path = self.controller.settings_draft().bun_executable.clone();
         self.settings_bun_path
             .update(cx, |state, cx| state.set_value(bun_path, window, cx));
+        let global_shortcut = self.controller.settings_draft().global_shortcut.clone();
+        self.settings_global_shortcut
+            .update(cx, |state, cx| state.set_value(global_shortcut, window, cx));
         self.request_dialog_window(Dialog::Settings, cx);
         cx.notify();
     }
@@ -1441,7 +1611,7 @@ impl SpeechTtApp {
             let app_for_window = app.clone();
             let opened = shell_window.update(cx, |_, window, cx| {
                 let bounds = dialog_window_bounds(dialog, window, cx);
-                let options = WindowOptions {
+                let options = crate::startup::with_window_identity(WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     kind: WindowKind::Floating,
                     focus: true,
@@ -1449,7 +1619,7 @@ impl SpeechTtApp {
                     is_resizable: false,
                     is_minimizable: false,
                     ..WindowOptions::default()
-                };
+                });
                 gpui_kit::open_window(options, cx, move |window, cx| {
                     window.set_window_title(&title);
                     cx.new(|cx| DialogWindow::new(dialog, app_for_window, window, cx))
@@ -1586,10 +1756,11 @@ impl SpeechTtApp {
         true
     }
 
-    /// Mirrors a typed `Bun path` into both the controller and its input.
+    /// Mirrors the persisted `bun_executable` value into the draft and field
+    /// state, for test and recovery wiring.
     ///
-    /// The same pair the API-key setter mirrors: the draft is what the save
-    /// reads, the input is what the dialog shows, and they must not diverge.
+    /// The draft is what the save reads; the field state stays in lockstep
+    /// even though the Settings dialog draws no row for it.
     pub fn set_settings_bun_executable(
         &mut self,
         value: impl Into<String>,
@@ -1613,6 +1784,36 @@ impl SpeechTtApp {
         let value = value.into();
         self.controller.set_settings_api_key(value.clone());
         self.settings_api_key
+            .update(cx, |state, cx| state.set_value(value, window, cx));
+        cx.notify();
+    }
+
+    /// Mirrors the `Start in system tray` switch into the draft.
+    pub fn set_settings_start_in_tray(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.controller.set_settings_start_in_tray(value);
+        cx.notify();
+    }
+
+    /// Commits the Settings dialog's system-tray icon theme into the draft.
+    pub fn set_settings_tray_icon_theme(&mut self, theme: &str, cx: &mut Context<Self>) -> bool {
+        if !self.controller.set_settings_tray_icon_theme(theme) {
+            return false;
+        }
+        cx.notify();
+        true
+    }
+
+    /// Mirrors a typed global shortcut into the controller and its input.
+    pub fn set_settings_global_shortcut(
+        &mut self,
+        value: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let value = value.into();
+        self.controller.set_settings_global_shortcut(value.clone());
+        self.controller.clear_hotkey_error();
+        self.settings_global_shortcut
             .update(cx, |state, cx| state.set_value(value, window, cx));
         cx.notify();
     }
@@ -1643,7 +1844,23 @@ impl SpeechTtApp {
         let Some(change) = self.controller.settings_change() else {
             return false;
         };
+        let register_shortcut = self.tray_active.get()
+            && shortcut_identity(&self.stored_settings.global_shortcut)
+                != shortcut_identity(&change.global_shortcut);
+        if register_shortcut && !self.register_shortcut_value(&change.global_shortcut) {
+            // The changed shortcut could not be registered: restore the
+            // previous binding, leave the stored settings untouched, and keep
+            // Settings open with the conflict note.
+            let previous = self.stored_settings.global_shortcut.clone();
+            self.restore_hotkey_registration(&previous);
+            cx.notify();
+            return false;
+        }
         if !self.apply_settings_change(change) {
+            if register_shortcut {
+                let previous = self.stored_settings.global_shortcut.clone();
+                self.restore_hotkey_registration(&previous);
+            }
             cx.notify();
             return false;
         }
@@ -1662,10 +1879,13 @@ impl SpeechTtApp {
     /// take. The draft key is written only to the store; it never appears in
     /// `pending_settings` debug output because `SettingsChange` redacts it.
     ///
-    /// Returns whether the store accepted the value. Attaching a backend is
-    /// [`SpeechTtApp::save_settings`]'s job because it needs the window context.
+    /// Returns whether the store accepted the value. A changed global shortcut
+    /// is registered by [`SpeechTtApp::save_settings`] before this persists it;
+    /// attaching a backend is also `save_settings`'s job because it needs the
+    /// window context.
     pub fn apply_settings_change(&mut self, change: SettingsChange) -> bool {
         let next = settings_after_change(&change, &self.stored_settings);
+        let tray_icon_theme = next.effective_tray_icon_theme();
 
         self.pending_settings = Some(change);
 
@@ -1673,6 +1893,7 @@ impl SpeechTtApp {
             Ok(()) => {
                 self.stored_settings = next.clone();
                 self.controller.apply_settings(next);
+                self.set_tray_theme(tray_icon_theme);
                 self.controller.dismiss_error();
                 // Re-run the handshake so the newly saved key flips the
                 // provider to CONNECTED without reopening the app. When no
@@ -1689,6 +1910,215 @@ impl SpeechTtApp {
                 false
             }
         }
+    }
+
+    /// Enables tray mode: keeps the process alive on window close, registers
+    /// the configured global shortcut and starts the tray/hotkey pump.
+    ///
+    /// Production calls this from [`Self::new_tray`]; headless tests call it
+    /// after injecting fake tray and hotkey backends.
+    pub fn activate_tray_mode(&mut self, cx: &mut Context<Self>) {
+        self.tray_active.set(true);
+        self.set_tray_theme(self.tray_icon_theme);
+        self.set_tray_status(TrayStatus::Idle);
+        self.register_hotkey_from_settings();
+        self.start_tray_pump(cx);
+    }
+
+    /// Registers the persisted global shortcut for the current tray session.
+    fn register_hotkey_from_settings(&mut self) {
+        let raw = self.stored_settings.global_shortcut.clone();
+        let _ = self.register_shortcut_value(&raw);
+    }
+
+    /// Attempts to register `raw` as the active global shortcut.
+    ///
+    /// An empty `raw` means the default shortcut. On success the stored
+    /// registration note clears and an `Error` tray status returns to `Idle`;
+    /// a recording or transcribing status is left alone. On failure the
+    /// controller note is updated, a redacted diagnostic line is written and
+    /// the tray status becomes `Error`. Returns whether registration succeeded.
+    fn register_shortcut_value(&mut self, raw: &str) -> bool {
+        let trimmed = raw.trim();
+        let source = if trimmed.is_empty() {
+            DEFAULT_GLOBAL_SHORTCUT
+        } else {
+            trimmed
+        };
+        match GlobalShortcutSpec::parse(source) {
+            Ok(spec) => {
+                let canonical = spec.canonical();
+                let Some(hotkey) = self.hotkey.as_mut() else {
+                    return true;
+                };
+                match hotkey.register(&spec) {
+                    Ok(()) => {
+                        self.controller.clear_hotkey_error();
+                        self.clear_tray_error();
+                        true
+                    }
+                    Err(error) => {
+                        self.controller
+                            .note_hotkey_error(hotkey_error_note(&canonical, &error));
+                        crate::diagnostics::log_hotkey_warning(&canonical, &error.to_string());
+                        self.set_tray_status(TrayStatus::Error);
+                        false
+                    }
+                }
+            }
+            Err(error) => {
+                self.controller
+                    .note_hotkey_error(hotkey_error_note(trimmed, &error));
+                crate::diagnostics::log_hotkey_warning(trimmed, &error.to_string());
+                self.set_tray_status(TrayStatus::Error);
+                false
+            }
+        }
+    }
+
+    /// Restores the previous shortcut binding after a failed save or failed
+    /// replacement, without changing the conflict note or tray status.
+    fn restore_hotkey_registration(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        let source = if trimmed.is_empty() {
+            DEFAULT_GLOBAL_SHORTCUT
+        } else {
+            trimmed
+        };
+        if let Ok(spec) = GlobalShortcutSpec::parse(source)
+            && let Some(hotkey) = self.hotkey.as_mut()
+        {
+            let _ = hotkey.register(&spec);
+        }
+    }
+
+    /// Returns an `Error` tray status to `Idle` without disturbing an active
+    /// take's `Recording` or `Transcribing` status.
+    fn clear_tray_error(&mut self) {
+        if self.tray_status == TrayStatus::Error {
+            self.set_tray_status(TrayStatus::Idle);
+        }
+    }
+
+    fn set_tray_status(&mut self, status: TrayStatus) {
+        self.tray_status = status;
+        if let Some(tray) = self.tray.as_mut() {
+            tray.set_status(status);
+        }
+    }
+
+    /// Stores the tray icon theme and pushes it to the tray backend.
+    fn set_tray_theme(&mut self, theme: TrayIconTheme) {
+        self.tray_icon_theme = theme;
+        if let Some(tray) = self.tray.as_mut() {
+            tray.set_theme(theme);
+        }
+    }
+
+    fn start_tray_pump(&mut self, cx: &mut Context<Self>) {
+        self._tray_task = None;
+        self._tray_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let updated = this.update_in(cx, |this, window, cx| {
+                    this.pump_tray_and_hotkey(window, cx);
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Drains pending tray actions and global-shortcut presses once.
+    pub fn pump_tray_and_hotkey(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let actions = self
+            .tray
+            .as_mut()
+            .map(|tray| tray.take_actions())
+            .unwrap_or_default();
+        for action in actions {
+            self.handle_tray_action(action, window, cx);
+        }
+
+        let pressed = self
+            .hotkey
+            .as_ref()
+            .and_then(|hotkey| hotkey.try_recv())
+            .is_some();
+        if pressed {
+            self.handle_hotkey_press(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Applies one tray action: toggle the widget window, open Help or
+    /// Settings, or quit.
+    pub fn handle_tray_action(
+        &mut self,
+        action: TrayAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            TrayAction::ToggleWidget => match toggle_for(window.is_window_active()) {
+                WidgetToggle::Hide => {
+                    if window.is_minimizable() {
+                        window.minimize_window();
+                    }
+                }
+                WidgetToggle::Show => self.show_widget(window, cx),
+            },
+            TrayAction::OpenHelp => {
+                self.show_widget(window, cx);
+                self.open_help(window, cx);
+            }
+            TrayAction::OpenSettings => {
+                self.show_widget(window, cx);
+                self.open_settings(window, cx);
+            }
+            TrayAction::Quit => {
+                self.quit_requested = true;
+                cx.quit();
+            }
+        }
+    }
+
+    /// Brings the widget window to the foreground from the tray.
+    ///
+    /// Focuses the shell window handle and the window the tray pump is running
+    /// on, which is the same pair the tray actions use to raise the widget.
+    fn show_widget(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.shell_window.update(cx, |_, shell, _| {
+            shell.activate_window();
+        });
+        window.activate_window();
+    }
+
+    /// Applies one global-shortcut press to the live dictation flow.
+    pub fn handle_hotkey_press(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.controller.handle_global_hotkey_toggle() {
+            HotkeyIntent::StartLiveTake => {
+                self.rewind_caption();
+                self.start_audio_capture(cx);
+                self.set_tray_status(TrayStatus::Recording);
+            }
+            HotkeyIntent::StopAndPaste => {
+                self.stop_audio_capture();
+                self.set_tray_status(TrayStatus::Transcribing);
+            }
+            HotkeyIntent::OpenRecovery => {
+                self.set_tray_status(TrayStatus::Error);
+                let _ = self.shell_window.update(cx, |_, shell, _| {
+                    shell.activate_window();
+                });
+                self.open_settings(window, cx);
+            }
+            HotkeyIntent::Noop => {}
+        }
+        cx.notify();
     }
 
     fn clear_settings_key(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2238,6 +2668,29 @@ impl AudioSource for LazyCpalAudioSource {
     }
 }
 
+/// Whether the widget window may close for a tray-mode flag.
+///
+/// A normal launch closes with its last window; tray mode refuses the close so
+/// the window can be tucked away and the process kept alive.
+fn window_should_close(tray_active: bool) -> bool {
+    !tray_active
+}
+
+/// The effective identity of a global-shortcut field value.
+///
+/// Empty means the default shortcut; a valid value compares by its canonical
+/// form so `Ctrl+Alt+B` and `ctrl+alt+b` are the same binding. Invalid input
+/// falls back to its trimmed lowercase form.
+fn shortcut_identity(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_GLOBAL_SHORTCUT.to_owned();
+    }
+    GlobalShortcutSpec::parse(trimmed)
+        .map(|spec| spec.canonical())
+        .unwrap_or_else(|_| trimmed.to_ascii_lowercase())
+}
+
 /// The Settings a committed change produces from the stored file.
 ///
 /// Every field of [`SettingsChange`] is copied here; a field the change carries
@@ -2256,6 +2709,9 @@ fn settings_after_change(change: &SettingsChange, stored: &Settings) -> Settings
         bun_executable: change.bun_executable.trim().to_owned(),
         shortcuts: stored.shortcuts.clone(),
         auto_paste: stored.auto_paste,
+        start_in_tray: change.start_in_tray,
+        tray_icon_theme: change.tray_icon_theme.clone(),
+        global_shortcut: change.global_shortcut.clone(),
         window: stored.window,
     };
     if let Some(key) = &change.api_key {
@@ -2368,10 +2824,18 @@ impl SttSessionSink for UnavailableSink {
 mod tests {
     use super::{
         configured_bun_path, configured_path_problem, copyable_selection, settings_after_change,
+        window_should_close,
     };
     use crate::controller::{BackendFailure, SettingsChange};
     use speechtt_core::settings::Settings;
     use std::path::{Path, PathBuf};
+
+    /// A tray-mode window refuses to close so the process stays resident.
+    #[test]
+    fn window_close_is_allowed_only_outside_tray_mode() {
+        assert!(!window_should_close(true));
+        assert!(window_should_close(false));
+    }
 
     /// A path copied from a shell prompt starts with `~`, which the shell would
     /// have expanded. The widget must resolve it against `$HOME` itself,
@@ -2465,12 +2929,18 @@ mod tests {
             language_model: None,
             bun_executable: "  /home/ada/.bun/bin/bun  ".to_owned(),
             api_key: None,
+            start_in_tray: true,
+            tray_icon_theme: "light".to_owned(),
+            global_shortcut: "ctrl+alt+b".to_owned(),
         };
 
         let next = settings_after_change(&change, &stored);
 
         assert_eq!(next.bun_executable, "/home/ada/.bun/bin/bun");
         assert_eq!(next.language, "de");
+        assert!(next.start_in_tray);
+        assert_eq!(next.tray_icon_theme, "light");
+        assert_eq!(next.global_shortcut, "ctrl+alt+b");
         assert!(!next.auto_paste, "a field the dialog does not edit is kept");
         assert_eq!(next.api_keys, stored.api_keys);
     }

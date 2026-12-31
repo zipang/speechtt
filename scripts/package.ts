@@ -7,8 +7,8 @@
  * `sha256sum` companion and prints the `gh release create` command. Only `--release` executes that
  * command; a plain `bun run package` builds and prints.
  *
- * A `--release` run commits the version bump and pushes it before publishing, so the tag
- * `gh release create` creates points at a commit whose `Cargo.toml` names the released version.
+ * A `--release` run commits the version bump and pushes it before publishing, so the tag `gh
+ * release create` creates points at a commit whose `Cargo.toml` names the released version.
  *
  * The bump comes first because the version is compiled into the binary: the artifact name and the
  * `V<version>` the widget shows must be the same number. A failure after the write restores the
@@ -90,6 +90,8 @@ export interface CliDeps {
 	readonly fetch: (url: string, destination: string) => Promise<void>;
 	/** Whether a path exists. */
 	readonly exists: (path: string) => boolean;
+	/** Whether the binary file at `path` contains the exact byte sequence `needle`. */
+	readonly hasBinaryNeedle: (path: string, needle: string) => boolean;
 	/** Reads a text file. */
 	readonly readFile: (path: string) => string;
 	/** Writes a text file. */
@@ -371,17 +373,32 @@ export function appRunScriptLinux(): string {
 	].join("\n");
 }
 
-/** The desktop entry, byte for byte. */
-export function desktopEntryLinux(): string {
+/**
+ * The desktop entry, byte for byte, for `version`.
+ *
+ * `Version` is the Desktop Entry specification version (`1.0`), not the app version:
+ * `desktop-file-validate` rejects an application version there. `X-AppVersion` carries the app
+ * version instead. The `Daemon` action exposes the tray launch mode from the launcher; `AppRun`
+ * forwards `"$@"`.
+ */
+export function desktopEntryLinux(version: string): string {
 	return [
 		"[Desktop Entry]",
 		"Type=Application",
+		"Version=1.0",
+		`X-AppVersion=${version}`,
 		"Name=SpeechTT",
 		"Comment=Floating speech-to-text widget",
 		"Exec=speechtt-ui",
 		"Icon=speechtt",
 		"Terminal=false",
 		"Categories=AudioVideo;Audio;Utility;",
+		"StartupWMClass=speechtt",
+		"Actions=Daemon;",
+		"",
+		"[Desktop Action Daemon]",
+		"Name=Start in tray",
+		"Exec=speechtt-ui --tray",
 		""
 	].join("\n");
 }
@@ -393,8 +410,8 @@ export function desktopEntryLinux(): string {
  * written to both their root and `usr/share` locations; the icon is copied twice for the same
  * reason. `speechtt.png` at the AppDir root must match `Icon=speechtt`.
  */
-export function stagePlanLinux(): StagePlan {
-	const desktop = desktopEntryLinux();
+export function stagePlanLinux(version: string): StagePlan {
+	const desktop = desktopEntryLinux(version);
 	return {
 		appDir: APP_DIR,
 		files: [
@@ -630,6 +647,25 @@ function checkWorkerBundle(deps: CliDeps, path: string): boolean {
 	return true;
 }
 
+/**
+ * Checks that the built widget binary embeds `SPEECHTT V<version>`.
+ *
+ * The footer's version label (`BuildStatus::version_label`) is compiled into the binary from
+ * `CARGO_PKG_VERSION`, so its absence means the binary does not match the artifact name — a stale
+ * release build reused by `--no-build` or a build that ignored the bumped manifest. Returns `false`
+ * after printing why.
+ */
+function checkBinaryVersion(deps: CliDeps, path: string, version: string): boolean {
+	const needle = `SPEECHTT V${version}`;
+	if (!deps.hasBinaryNeedle(path, needle)) {
+		deps.err(
+			`package: ${path} does not embed \`${needle}\`; it does not match release version ${version}`
+		);
+		return false;
+	}
+	return true;
+}
+
 interface ParsedArguments {
 	readonly dryRun: boolean;
 	readonly noBuild: boolean;
@@ -776,10 +812,11 @@ function publishRelease(deps: CliDeps, version: string, arch: Arch): boolean {
  * files a run would discard from `dist/`, and runs only the read-only `cargo metadata` query, the
  * `dist/` listing and — under `--release` — the `git status --porcelain` guard, whose blocking
  * paths it reports instead of aborting. `--no-build` reuses `target/release/speechtt-ui` and
- * `dist/worker.js`, checks that bundle for bare imports, and fails with exit `1` when either
- * artifact is absent. `--no-bump` packages the current version without writing the manifest.
- * `--release` on a run that bumped commits the version files and pushes before it executes `gh`; a
- * plain run prints the commands and stops.
+ * `dist/worker.js`, checks that bundle for bare imports and that the binary embeds `SPEECHTT
+ * V<version>`, and fails with exit `1` when either artifact is absent or stale. `--no-bump`
+ * packages the current version without writing the manifest. `--release` on a run that bumped
+ * commits the version files and pushes before it executes `gh`; a plain run prints the commands and
+ * stops.
  */
 export async function runCli(argv: readonly string[], deps: CliDeps): Promise<number> {
 	try {
@@ -848,7 +885,7 @@ async function runPipeline(argv: readonly string[], deps: CliDeps): Promise<numb
 	// `--no-bump` keep the version already compiled into the artifacts they reuse.
 	const releaseVersion =
 		parsed.noBump || parsed.noBuild ? currentVersion : nextPatchVersion(currentVersion);
-	const plan = stagePlanLinux();
+	const plan = stagePlanLinux(releaseVersion);
 
 	if (parsed.dryRun) {
 		const name = appImageFileName(releaseVersion, arch);
@@ -892,6 +929,9 @@ async function runPipeline(argv: readonly string[], deps: CliDeps): Promise<numb
 			}
 		}
 		if (!checkWorkerBundle(deps, WORKER_BUNDLE)) {
+			return 1;
+		}
+		if (!checkBinaryVersion(deps, RELEASE_BINARY, releaseVersion)) {
 			return 1;
 		}
 	}
@@ -957,6 +997,9 @@ async function runPipeline(argv: readonly string[], deps: CliDeps): Promise<numb
 			}
 			if (!deps.exists(RELEASE_BINARY)) {
 				deps.err(`package: ${RELEASE_BINARY} was not produced by cargo build`);
+				return 1;
+			}
+			if (!checkBinaryVersion(deps, RELEASE_BINARY, version)) {
 				return 1;
 			}
 		}
@@ -1065,6 +1108,7 @@ function systemDeps(): CliDeps {
 			await Bun.write(destination, response);
 		},
 		exists: (path) => fs.existsSync(path),
+		hasBinaryNeedle: (path, needle) => fs.readFileSync(path).includes(needle),
 		readFile: (path) => fs.readFileSync(path, "utf8"),
 		writeFile: (path, contents) => {
 			fs.writeFileSync(path, contents);

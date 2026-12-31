@@ -34,6 +34,7 @@ mod text;
 mod toggle_round_button;
 mod transcription_mode_badge;
 mod transport_header;
+mod tray_icon_select;
 mod waveform;
 
 pub use action_button::{ActionButton, ActionTone};
@@ -74,4 +75,5 @@ pub use toggle_round_button::{
 };
 pub use transcription_mode_badge::{TranscriptionModeBadge, mode_label};
 pub use transport_header::{TransportHeader, TransportModel};
+pub use tray_icon_select::{TrayIconItem, TrayIconSelect};
 pub use waveform::Waveform;

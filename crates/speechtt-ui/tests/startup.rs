@@ -221,6 +221,46 @@ fn window_options_keep_a_usable_persisted_layout() {
     );
 }
 
+/// Every window the application opens carries the desktop identity the
+/// AppImage desktop entry advertises: the `speechtt` app id and the embedded
+/// icon.
+#[test]
+fn window_options_carry_the_app_id_and_icon() {
+    let options = startup::window_options(None, &[]);
+
+    assert_eq!(
+        options.app_id.as_deref(),
+        Some(startup::APP_ID),
+        "the widget window must declare the `speechtt` app id"
+    );
+    assert_eq!(options.app_id.as_deref(), Some("speechtt"));
+    let icon = options.icon.expect("the widget window carries an icon");
+    assert_eq!(
+        (icon.width(), icon.height()),
+        (256, 256),
+        "the icon is decoded from the 256x256 packaging PNG"
+    );
+    assert!(!icon.as_raw().is_empty());
+}
+
+/// Dialog windows share the widget's app id and icon, so the desktop entry's
+/// `StartupWMClass` groups both window kinds under SpeechTT.
+#[test]
+fn dialog_window_identity_matches_the_widget() {
+    let options = startup::with_window_identity(Default::default());
+
+    assert_eq!(options.app_id.as_deref(), Some("speechtt"));
+    let icon = options.icon.expect("the dialog window carries an icon");
+    assert_eq!((icon.width(), icon.height()), (256, 256));
+    let widget = startup::window_options(None, &[])
+        .icon
+        .expect("widget icon");
+    assert!(
+        std::sync::Arc::ptr_eq(&icon, &widget),
+        "widget and dialog windows share the one decoded icon"
+    );
+}
+
 /// Guards the gate itself: `read` must fail loudly on a path typo rather than
 /// comparing against an empty string, which would let every check pass.
 #[test]

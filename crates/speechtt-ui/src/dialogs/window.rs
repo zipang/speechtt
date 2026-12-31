@@ -24,19 +24,21 @@ use gpui_kit::{
 use speechtt_core::actions::SessionAction;
 
 use crate::app::{SPEECHTT_DIALOG_CONTEXT, SpeechTtApp, ToggleHelp, ToggleSettings};
+use speechtt_core::settings::TrayIconTheme;
+
 use crate::components::{
     AppHeader, IconButton, LanguageItem, ModelOption, ProviderOption, SettingsSelectFields,
-    SettingsSnapshot,
+    SettingsSnapshot, TrayIconItem,
 };
-use crate::controller::{Dialog, HelpTab};
+use crate::controller::{Dialog, HelpTab, SettingsTab};
 use crate::dialogs::{help, settings, window_title};
 
 pub(crate) struct DialogWindow {
     dialog: Dialog,
     app: Entity<SpeechTtApp>,
     focus: FocusHandle,
-    /// The provider, take-default, cleanup-model and language dropdowns of the
-    /// Settings dialog.
+    /// The provider, take-default, cleanup-model, language and tray-icon
+    /// dropdowns of the Settings dialog.
     selects: SettingsSelectFields,
     /// Keeps the select and app subscriptions alive; dropped with the window.
     _subscriptions: Vec<Subscription>,
@@ -103,6 +105,16 @@ impl DialogWindow {
                 }
             },
         );
+        let tray_icon_subscription = cx.subscribe(
+            selects.tray_icon(),
+            |this, _, event: &SelectEvent<SearchableVec<TrayIconItem>>, cx| {
+                if let SelectEvent::Confirm(Some(id)) = event {
+                    let id = id.to_string();
+                    this.app
+                        .update(cx, |app, cx| app.set_settings_tray_icon_theme(&id, cx));
+                }
+            },
+        );
         // An arriving catalogue changes the menus, so the open dialog repaints.
         let app_observer = cx.observe(&app, |_, _, cx| cx.notify());
 
@@ -117,6 +129,7 @@ impl DialogWindow {
                 batch_subscription,
                 cleanup_subscription,
                 language_subscription,
+                tray_icon_subscription,
                 app_observer,
             ],
         }
@@ -172,6 +185,17 @@ impl DialogWindow {
         self.app.update(cx, |app, cx| app.set_help_tab(tab, cx));
     }
 
+    /// Switches the Settings dialog page (AI Gateway / System).
+    pub(crate) fn select_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        self.app.update(cx, |app, cx| app.set_settings_tab(tab, cx));
+    }
+
+    /// Mirrors the `Start in system tray` switch into the draft.
+    pub(crate) fn set_start_in_tray(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.app
+            .update(cx, |app, cx| app.set_settings_start_in_tray(value, cx));
+    }
+
     pub(crate) fn toggle_key_reveal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.app
             .update(cx, |app, cx| app.toggle_settings_key_reveal(window, cx));
@@ -204,6 +228,14 @@ impl Render for DialogWindow {
                 languages: controller.settings_language_options(),
                 // An unset language is Auto, whose value is the empty string.
                 selected_language: Some(draft.language.clone().unwrap_or_default()),
+                tray_icon_themes: controller.settings_tray_icon_theme_options(),
+                // An unset or unrecognised theme resolves to Dark.
+                selected_tray_icon_theme: Some(
+                    TrayIconTheme::parse(&draft.tray_icon_theme)
+                        .unwrap_or_default()
+                        .as_str()
+                        .to_owned(),
+                ),
             }
         };
         self.selects.sync(snapshot, window, cx);

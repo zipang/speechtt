@@ -5,12 +5,14 @@
 //! strip is dismissed. Log lines never contain transcript text or secrets.
 //!
 //! Read by `controller::SessionController::report_error` and by the event pump
-//! in `controller::SessionController::handle_stt_event`; nothing else writes an
-//! error line. `lib.rs::run` writes the launch handshake ([`log_launched`])
-//! through the same channel, and `tests/launch.rs` waits for it to judge a real
-//! launch. `app::SpeechTtApp` writes the two startup markers — the Settings
-//! self-check ([`log_settings_recovery`]) and the first catalogue
-//! ([`log_catalogue_loaded`] / [`log_catalogue_respawned`]) — here as well, so
+//! in `controller::SessionController::handle_stt_event` for error lines.
+//! `lib.rs::run` writes both launch handshakes ([`log_launched`] for a normal
+//! launch, [`log_tray_started`] for a tray launch), and `tests/launch.rs` and
+//! `tests/tray_mode.rs` wait for [`launched_line`] and [`tray_started_line`]
+//! respectively. `app::SpeechTtApp` writes the startup markers
+//! ([`log_settings_recovery`], [`log_catalogue_loaded`] /
+//! [`log_catalogue_respawned`]), the hotkey warning
+//! ([`log_hotkey_warning`]) and the tray warning ([`log_tray_warning`]), so
 //! every `[speechtt]` line has one writer and one format.
 
 use crate::controller::{AppError, sanitize_detail};
@@ -40,6 +42,63 @@ pub fn launched_line() -> String {
 /// Called by `lib.rs::run` once the window is open; nothing else writes it.
 pub fn log_launched() {
     eprintln!("{}", launched_line());
+}
+
+/// Status token of the launch handshake when the process starts in the tray.
+const TRAY_READY_STATUS: &str = "tray-ready";
+
+/// The line a tray-mode launch writes once the daemon service is running.
+///
+/// Mirrors [`launched_line`] for `--tray` / `--daemon` launches, which open no
+/// visible main window; `tests/tray_mode.rs` waits for it to tell a live tray
+/// process from one that exited during startup.
+#[must_use]
+pub fn tray_started_line() -> String {
+    format!("[speechtt] startup status={TRAY_READY_STATUS}")
+}
+
+/// Write the tray launch line [`tray_started_line`] describes.
+///
+/// Called by `lib.rs::run` in tray mode once the tray-mode view is built;
+/// nothing else writes it.
+pub fn log_tray_started() {
+    eprintln!("{}", tray_started_line());
+}
+
+/// The redacted line for a global shortcut that could not be registered or
+/// parsed.
+///
+/// `shortcut` is the attempted binding and `reason` the control's cause; both
+/// pass through [`sanitize_detail`], so no credential shape reaches stderr.
+#[must_use]
+pub fn hotkey_warning_line(shortcut: &str, reason: &str) -> String {
+    format!(
+        "[speechtt] hotkey shortcut={} status=error detail=\"{}\"",
+        sanitize_detail(shortcut),
+        sanitize_detail(reason)
+    )
+}
+
+/// Write the line [`hotkey_warning_line`] describes.
+pub fn log_hotkey_warning(shortcut: &str, reason: &str) {
+    eprintln!("{}", hotkey_warning_line(shortcut, reason));
+}
+
+/// The redacted line for a tray backend that could not start.
+///
+/// The app keeps running without a tray icon when this happens, so the line
+/// records the cause instead of aborting the launch.
+#[must_use]
+pub fn tray_warning_line(reason: &str) -> String {
+    format!(
+        "[speechtt] tray status=error detail=\"{}\"",
+        sanitize_detail(reason)
+    )
+}
+
+/// Write the line [`tray_warning_line`] describes.
+pub fn log_tray_warning(reason: &str) {
+    eprintln!("{}", tray_warning_line(reason));
 }
 
 /// The line the startup self-check writes when it opens Settings:
@@ -288,6 +347,27 @@ mod tests {
 
     /// The startup markers keep the shape T40.11's artifact check observes, and
     /// a respawned catalogue is never labelled as a startup one.
+    #[test]
+    fn tray_and_hotkey_warnings_are_one_redacted_line() {
+        assert_eq!(tray_started_line(), "[speechtt] startup status=tray-ready");
+        assert_eq!(tray_started_line().lines().count(), 1);
+
+        let warning = hotkey_warning_line("ctrl+alt+space", "already registered sk-live-secret");
+        assert_eq!(
+            warning,
+            "[speechtt] hotkey shortcut=ctrl+alt+space status=error detail=\"already registered [REDACTED]\""
+        );
+        assert!(!warning.contains("sk-live-secret"));
+        assert_eq!(warning.lines().count(), 1);
+
+        let tray = tray_warning_line("no session bus");
+        assert_eq!(
+            tray,
+            "[speechtt] tray status=error detail=\"no session bus\""
+        );
+        assert_eq!(tray.lines().count(), 1);
+    }
+
     #[test]
     fn the_startup_markers_keep_their_command_line_shape() {
         assert_eq!(

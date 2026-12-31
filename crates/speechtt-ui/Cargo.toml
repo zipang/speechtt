@@ -6,7 +6,18 @@ edition.workspace = true
 [dependencies]
 gpui-kit.workspace = true
 speechtt-core = { path = "../speechtt-core" }
+# Decodes the embedded `packaging/speechtt.png` window icon. PNG only, matching
+# the locked `image` version the rendering stack already pulls in.
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 
 [dev-dependencies]
 # Headless UI integration tests (gpui-kit's #[gpui_kit::test] machinery).
 gpui-kit = { workspace = true, features = ["test-support"] }
+
+# System tray adapter for daemon/tray mode. Linux uses the pure-Rust ksni
+# StatusNotifierItem backend so no GTK loop is required.
+[target.'cfg(target_os = "linux")'.dependencies]
+tray-icon = { version = "0.29.0", default-features = false, features = ["ksni"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+tray-icon = "0.29.0"
