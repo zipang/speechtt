@@ -7,6 +7,7 @@ pub mod actions;
 pub mod audio;
 pub mod backend;
 pub mod fft;
+pub mod hotkey;
 pub mod media;
 pub mod output;
 pub mod protocol;
