@@ -35,17 +35,31 @@ pub mod clipboard {
 
     use super::OutputError;
 
-    /// Destination for clipboard writes. Implemented by the UI fake and by
-    /// [`SystemClipboard`].
+    /// Destination for clipboard reads and writes.
+    ///
+    /// Implemented by [`SystemClipboard`] and by UI/test fakes, and consumed by
+    /// [`copy_transcript`], [`super::paste::copy_and_paste`] and
+    /// [`super::paste::copy_paste_and_restore`].
     pub trait ClipboardSink: Send {
         /// Places `text` on the clipboard exactly as given.
         fn copy(&mut self, text: &str) -> Result<(), OutputError>;
+
+        /// Reads the current plain-text clipboard value, if any.
+        ///
+        /// Returns `Ok(None)` when the clipboard is empty or holds non-text
+        /// data (such as an image or a file list). The default implementation
+        /// returns `Ok(None)`, so a sink that only needs to copy can omit it
+        /// and [`super::paste::copy_paste_and_restore`] skips restore.
+        fn read_text(&mut self) -> Result<Option<String>, OutputError> {
+            Ok(None)
+        }
     }
 
     /// Real clipboard backed by `arboard`.
     ///
-    /// The platform handle is created on the first copy, so constructing this
-    /// type never opens a display connection or touches the clipboard.
+    /// The platform handle is created lazily on the first clipboard use (a
+    /// copy or a read), so constructing this type never opens a display
+    /// connection or touches the clipboard.
     #[derive(Default)]
     pub struct SystemClipboard {
         handle: Option<arboard::Clipboard>,
@@ -75,20 +89,50 @@ pub mod clipboard {
         }
     }
 
+    impl SystemClipboard {
+        /// Opens the platform clipboard on first use and keeps it open for the
+        /// lifetime of the sink, so a restored value keeps being served while
+        /// the host process stays alive.
+        fn handle(&mut self) -> Result<&mut arboard::Clipboard, OutputError> {
+            if self.handle.is_none() {
+                let handle = arboard::Clipboard::new().map_err(clipboard_error)?;
+                self.handle = Some(handle);
+            }
+            self.handle
+                .as_mut()
+                .ok_or_else(|| OutputError::Clipboard("clipboard handle is unavailable".to_owned()))
+        }
+    }
+
     impl ClipboardSink for SystemClipboard {
         fn copy(&mut self, text: &str) -> Result<(), OutputError> {
-            let handle = match &mut self.handle {
-                Some(handle) => handle,
-                None => self
-                    .handle
-                    .insert(arboard::Clipboard::new().map_err(clipboard_error)?),
-            };
-            handle.set_text(text).map_err(clipboard_error)
+            self.handle()?.set_text(text).map_err(clipboard_error)
+        }
+
+        fn read_text(&mut self) -> Result<Option<String>, OutputError> {
+            let text = self.handle()?.get_text();
+            map_read_result(text)
         }
     }
 
     fn clipboard_error(error: arboard::Error) -> OutputError {
         OutputError::Clipboard(error.to_string())
+    }
+
+    /// Maps an `arboard` read result onto the crate's clipboard vocabulary.
+    ///
+    /// `ContentNotAvailable` is the ordinary "empty or non-text clipboard"
+    /// answer and becomes `Ok(None)`; every other variant is a real clipboard
+    /// failure. Kept free of any `arboard::Clipboard` state so it can be
+    /// unit-tested without a display server.
+    fn map_read_result(
+        result: Result<String, arboard::Error>,
+    ) -> Result<Option<String>, OutputError> {
+        match result {
+            Ok(text) => Ok(Some(text)),
+            Err(arboard::Error::ContentNotAvailable) => Ok(None),
+            Err(error) => Err(clipboard_error(error)),
+        }
     }
 
     /// What was copied, so the UI can say "Copied 214 characters" without
@@ -119,10 +163,20 @@ pub mod clipboard {
         })
     }
 
+    /// Trim both transcript parts.
+    fn trimmed_parts<'a>(committed: &'a str, live: &'a str) -> (&'a str, &'a str) {
+        (committed.trim(), live.trim())
+    }
+
+    /// Whether joining `committed` and `live` would yield an empty transcript.
+    pub(super) fn is_empty_transcript(committed: &str, live: &str) -> bool {
+        let (committed, live) = trimmed_parts(committed, live);
+        committed.is_empty() && live.is_empty()
+    }
+
     /// Trim both parts and join them with exactly one space.
     fn compose(committed: &str, live: &str) -> String {
-        let committed = committed.trim();
-        let live = live.trim();
+        let (committed, live) = trimmed_parts(committed, live);
         match (committed.is_empty(), live.is_empty()) {
             (true, true) => String::new(),
             (true, false) => live.to_owned(),
@@ -286,13 +340,64 @@ pub mod clipboard {
             assert!(sink.handle.is_none());
             assert!(format!("{sink:?}").contains("uninitialised"));
         }
+
+        #[test]
+        fn default_read_text_reports_no_previous_text() {
+            let (mut sink, _log) = RecordingClipboard::new();
+
+            assert_eq!(sink.read_text().expect("default read succeeds"), None);
+        }
+
+        #[test]
+        fn clipboard_read_text_passes_through_a_plain_text_value() {
+            let result = map_read_result(Ok("previous".to_owned()));
+
+            assert_eq!(result.expect("read succeeds"), Some("previous".to_owned()));
+        }
+
+        #[test]
+        fn clipboard_read_content_not_available_maps_to_none() {
+            let result = map_read_result(Err(arboard::Error::ContentNotAvailable));
+
+            assert_eq!(result.expect("read succeeds"), None);
+        }
+
+        #[test]
+        fn clipboard_read_other_errors_map_to_clipboard_error() {
+            let errors = [
+                arboard::Error::ClipboardOccupied,
+                arboard::Error::ClipboardNotSupported,
+                arboard::Error::ConversionFailure,
+                arboard::Error::Unknown {
+                    description: "display gone".to_owned(),
+                },
+            ];
+
+            for error in errors {
+                let message = error.to_string();
+                let result = map_read_result(Err(error));
+                match result {
+                    Err(OutputError::Clipboard(reason)) => assert_eq!(reason, message),
+                    other => panic!("expected Clipboard error, got {other:?}"),
+                }
+            }
+        }
     }
 }
 
 /// Pasting into the previously focused window.
+///
+/// [`copy_and_paste`] copies and pastes without touching the previous
+/// clipboard contents; [`copy_paste_and_restore`] snapshots the plain-text
+/// clipboard first and restores it after the paste for the daemon/tray
+/// dictation path. The UI calls [`copy_transcript`] directly, so both paste
+/// entry points currently have test-only callers; both accept injected
+/// [`ClipboardSink`] and [`PasteSink`] implementations.
 pub mod paste {
+    use std::time::Duration;
+
     use super::OutputError;
-    use super::clipboard::{ClipboardSink, CopySummary, copy_transcript};
+    use super::clipboard::{ClipboardSink, CopySummary, copy_transcript, is_empty_transcript};
 
     /// Synthesises the paste shortcut into the previously focused window.
     ///
@@ -358,6 +463,87 @@ pub mod paste {
         let summary = copy_transcript(clipboard, committed, live)?;
         paste.paste()?;
         Ok(summary)
+    }
+
+    /// Default wait between synthesising the paste shortcut and restoring the
+    /// previous clipboard text, giving the target application time to read it.
+    pub const DEFAULT_RESTORE_DELAY: Duration = Duration::from_millis(200);
+
+    /// Whether the previous clipboard text was restored after a successful
+    /// paste.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum RestoreStatus {
+        /// The previous plain-text clipboard value was written back.
+        Restored,
+        /// No plain-text value was captured before pasting (empty, non-text, or
+        /// unreadable clipboard), so nothing was restored.
+        SkippedNoPreviousText,
+        /// Pasting succeeded, but writing the previous value back failed.
+        RestoreFailed,
+    }
+
+    /// Outcome of [`copy_paste_and_restore`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct PasteOutcome {
+        pub summary: CopySummary,
+        pub restore: RestoreStatus,
+    }
+
+    /// Snapshots the current plain-text clipboard, copies and pastes the
+    /// transcript, waits `restore_delay`, and restores the snapshot if one
+    /// existed. This is the entry point for the daemon/tray dictation path,
+    /// where the transcript must land in the focused text field without
+    /// destroying what the user had copied beforehand; it is currently
+    /// exercised by tests.
+    ///
+    /// Invariants:
+    /// - An empty transcript returns `Err(OutputError::EmptyTranscript)` before
+    ///   reading, writing, pasting, or waiting.
+    /// - If `read_text()` returns `Ok(None)` or `Err(_)`, pasting still
+    ///   proceeds and `restore` is [`RestoreStatus::SkippedNoPreviousText`]:
+    ///   non-text clipboard content is overwritten and not restored.
+    /// - If copying fails, paste and restore are skipped.
+    /// - If pasting fails, the transcript remains on the clipboard, `wait` is
+    ///   not called, restore is skipped, and `Err(OutputError::Paste(_))` is
+    ///   returned.
+    /// - On paste success with a previous value, `wait(restore_delay)` runs
+    ///   before the previous value is written back.
+    /// - If writing the previous value back fails, the successful paste is
+    ///   still reported with [`RestoreStatus::RestoreFailed`]; it is never
+    ///   turned into a failed dictation.
+    ///
+    /// `wait` is injected so callers and tests control the pause without
+    /// sleeping on the calling thread inside this function.
+    pub fn copy_paste_and_restore(
+        clipboard: &mut dyn ClipboardSink,
+        paste: &mut dyn PasteSink,
+        committed: &str,
+        live: &str,
+        restore_delay: Duration,
+        wait: impl FnOnce(Duration),
+    ) -> Result<PasteOutcome, OutputError> {
+        if is_empty_transcript(committed, live) {
+            return Err(OutputError::EmptyTranscript);
+        }
+
+        // An empty, non-text or unreadable clipboard is not an error: the
+        // transcript still gets pasted, with nothing to restore.
+        let previous = clipboard.read_text().ok().flatten();
+        let summary = copy_transcript(clipboard, committed, live)?;
+        paste.paste()?;
+
+        let restore = match previous {
+            Some(text) => {
+                wait(restore_delay);
+                match clipboard.copy(&text) {
+                    Ok(()) => RestoreStatus::Restored,
+                    Err(_) => RestoreStatus::RestoreFailed,
+                }
+            }
+            None => RestoreStatus::SkippedNoPreviousText,
+        };
+
+        Ok(PasteOutcome { summary, restore })
     }
 
     #[cfg(test)]
@@ -521,6 +707,431 @@ pub mod paste {
             let paste = SystemPaste::new();
 
             assert_eq!(std::mem::size_of_val(&paste), 0);
+        }
+
+        struct RestoreClipboard {
+            log: Arc<Mutex<Vec<String>>>,
+            previous: Result<Option<String>, OutputError>,
+            fail_copy_on: Option<usize>,
+            copies: usize,
+        }
+
+        impl RestoreClipboard {
+            fn new(
+                log: &Arc<Mutex<Vec<String>>>,
+                previous: Result<Option<String>, OutputError>,
+            ) -> Self {
+                Self {
+                    log: Arc::clone(log),
+                    previous,
+                    fail_copy_on: None,
+                    copies: 0,
+                }
+            }
+
+            fn failing_copy_on(mut self, call: usize) -> Self {
+                self.fail_copy_on = Some(call);
+                self
+            }
+        }
+
+        impl ClipboardSink for RestoreClipboard {
+            fn copy(&mut self, text: &str) -> Result<(), OutputError> {
+                self.copies += 1;
+                self.log
+                    .lock()
+                    .expect("paste log is not poisoned")
+                    .push(format!("copy:{text}"));
+                if self.fail_copy_on == Some(self.copies) {
+                    Err(OutputError::Clipboard("not available".to_owned()))
+                } else {
+                    Ok(())
+                }
+            }
+
+            fn read_text(&mut self) -> Result<Option<String>, OutputError> {
+                self.log
+                    .lock()
+                    .expect("paste log is not poisoned")
+                    .push("read".to_owned());
+                match &self.previous {
+                    Ok(value) => Ok(value.clone()),
+                    Err(error) => Err(OutputError::Clipboard(error.to_string())),
+                }
+            }
+        }
+
+        struct RestorePaste {
+            log: Arc<Mutex<Vec<String>>>,
+            fail: bool,
+        }
+
+        impl PasteSink for RestorePaste {
+            fn paste(&mut self) -> Result<(), OutputError> {
+                self.log
+                    .lock()
+                    .expect("paste log is not poisoned")
+                    .push("paste".to_owned());
+                if self.fail {
+                    Err(OutputError::Paste("no display".to_owned()))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        fn wait_logger(log: &Arc<Mutex<Vec<String>>>) -> impl FnOnce(Duration) + '_ {
+            move |delay| {
+                log.lock()
+                    .expect("paste log is not poisoned")
+                    .push(format!("wait:{}", delay.as_millis()));
+            }
+        }
+
+        fn events(log: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+            log.lock().expect("paste log is not poisoned").clone()
+        }
+
+        #[test]
+        fn restores_previous_clipboard_after_paste_and_wait() {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let mut clipboard = RestoreClipboard::new(&log, Ok(Some("before".to_owned())));
+            let mut paste = RestorePaste {
+                log: Arc::clone(&log),
+                fail: false,
+            };
+
+            let outcome = copy_paste_and_restore(
+                &mut clipboard,
+                &mut paste,
+                "Hello",
+                "world",
+                Duration::from_millis(137),
+                wait_logger(&log),
+            )
+            .expect("paste and restore succeed");
+
+            assert_eq!(
+                events(&log),
+                vec![
+                    "read".to_owned(),
+                    "copy:Hello world".to_owned(),
+                    "paste".to_owned(),
+                    "wait:137".to_owned(),
+                    "copy:before".to_owned(),
+                ]
+            );
+            assert_eq!(
+                outcome,
+                PasteOutcome {
+                    summary: CopySummary {
+                        characters: 11,
+                        lines: 1
+                    },
+                    restore: RestoreStatus::Restored,
+                }
+            );
+        }
+
+        #[test]
+        fn default_restore_delay_is_two_hundred_millis() {
+            assert_eq!(DEFAULT_RESTORE_DELAY, Duration::from_millis(200));
+        }
+
+        #[test]
+        fn empty_transcript_touches_nothing() {
+            for (committed, live) in [("", ""), ("   ", "\n\t")] {
+                let log = Arc::new(Mutex::new(Vec::new()));
+                let mut clipboard = RestoreClipboard::new(&log, Ok(Some("before".to_owned())));
+                let mut paste = RestorePaste {
+                    log: Arc::clone(&log),
+                    fail: false,
+                };
+
+                let result = copy_paste_and_restore(
+                    &mut clipboard,
+                    &mut paste,
+                    committed,
+                    live,
+                    Duration::from_millis(5),
+                    wait_logger(&log),
+                );
+
+                assert!(
+                    matches!(result, Err(OutputError::EmptyTranscript)),
+                    "expected EmptyTranscript for {committed:?}/{live:?}"
+                );
+                assert!(events(&log).is_empty(), "no sink or wait is touched");
+            }
+        }
+
+        #[test]
+        fn missing_previous_text_still_pastes_without_waiting_or_restoring() {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let mut clipboard = RestoreClipboard::new(&log, Ok(None));
+            let mut paste = RestorePaste {
+                log: Arc::clone(&log),
+                fail: false,
+            };
+
+            let outcome = copy_paste_and_restore(
+                &mut clipboard,
+                &mut paste,
+                "Hello",
+                "",
+                Duration::from_millis(50),
+                wait_logger(&log),
+            )
+            .expect("paste succeeds");
+
+            assert_eq!(
+                events(&log),
+                vec![
+                    "read".to_owned(),
+                    "copy:Hello".to_owned(),
+                    "paste".to_owned(),
+                ]
+            );
+            assert_eq!(outcome.restore, RestoreStatus::SkippedNoPreviousText);
+        }
+
+        #[test]
+        fn unreadable_clipboard_still_pastes_without_waiting_or_restoring() {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let mut clipboard =
+                RestoreClipboard::new(&log, Err(OutputError::Clipboard("occupied".to_owned())));
+            let mut paste = RestorePaste {
+                log: Arc::clone(&log),
+                fail: false,
+            };
+
+            let outcome = copy_paste_and_restore(
+                &mut clipboard,
+                &mut paste,
+                "Hello",
+                "",
+                Duration::from_millis(50),
+                wait_logger(&log),
+            )
+            .expect("paste succeeds");
+
+            assert_eq!(
+                events(&log),
+                vec![
+                    "read".to_owned(),
+                    "copy:Hello".to_owned(),
+                    "paste".to_owned(),
+                ]
+            );
+            assert_eq!(outcome.restore, RestoreStatus::SkippedNoPreviousText);
+        }
+
+        #[test]
+        fn copy_failure_skips_paste_wait_and_restore() {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let mut clipboard =
+                RestoreClipboard::new(&log, Ok(Some("before".to_owned()))).failing_copy_on(1);
+            let mut paste = RestorePaste {
+                log: Arc::clone(&log),
+                fail: false,
+            };
+
+            let result = copy_paste_and_restore(
+                &mut clipboard,
+                &mut paste,
+                "Hello",
+                "",
+                Duration::from_millis(50),
+                wait_logger(&log),
+            );
+
+            assert!(matches!(result, Err(OutputError::Clipboard(_))));
+            assert_eq!(
+                events(&log),
+                vec!["read".to_owned(), "copy:Hello".to_owned()]
+            );
+        }
+
+        #[test]
+        fn paste_failure_keeps_transcript_without_waiting_or_restoring() {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let mut clipboard = RestoreClipboard::new(&log, Ok(Some("before".to_owned())));
+            let mut paste = RestorePaste {
+                log: Arc::clone(&log),
+                fail: true,
+            };
+
+            let result = copy_paste_and_restore(
+                &mut clipboard,
+                &mut paste,
+                "Hello",
+                "",
+                Duration::from_millis(50),
+                wait_logger(&log),
+            );
+
+            assert!(matches!(result, Err(OutputError::Paste(_))));
+            assert_eq!(
+                events(&log),
+                vec![
+                    "read".to_owned(),
+                    "copy:Hello".to_owned(),
+                    "paste".to_owned(),
+                ]
+            );
+        }
+
+        #[test]
+        fn restore_failure_still_reports_the_successful_paste() {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let mut clipboard =
+                RestoreClipboard::new(&log, Ok(Some("before".to_owned()))).failing_copy_on(2);
+            let mut paste = RestorePaste {
+                log: Arc::clone(&log),
+                fail: false,
+            };
+
+            let outcome = copy_paste_and_restore(
+                &mut clipboard,
+                &mut paste,
+                "a\nb",
+                "",
+                Duration::from_millis(25),
+                wait_logger(&log),
+            )
+            .expect("paste success is not turned into an error");
+
+            assert_eq!(
+                events(&log),
+                vec![
+                    "read".to_owned(),
+                    "copy:a\nb".to_owned(),
+                    "paste".to_owned(),
+                    "wait:25".to_owned(),
+                    "copy:before".to_owned(),
+                ]
+            );
+            assert_eq!(
+                outcome,
+                PasteOutcome {
+                    summary: CopySummary {
+                        characters: 3,
+                        lines: 2
+                    },
+                    restore: RestoreStatus::RestoreFailed,
+                }
+            );
+        }
+
+        #[test]
+        fn restoring_the_same_string_still_round_trips_in_order() {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let mut clipboard = RestoreClipboard::new(&log, Ok(Some("Hello".to_owned())));
+            let mut paste = RestorePaste {
+                log: Arc::clone(&log),
+                fail: false,
+            };
+
+            let outcome = copy_paste_and_restore(
+                &mut clipboard,
+                &mut paste,
+                "Hello",
+                "",
+                Duration::from_millis(10),
+                wait_logger(&log),
+            )
+            .expect("paste and restore succeed");
+
+            assert_eq!(
+                events(&log),
+                vec![
+                    "read".to_owned(),
+                    "copy:Hello".to_owned(),
+                    "paste".to_owned(),
+                    "wait:10".to_owned(),
+                    "copy:Hello".to_owned(),
+                ]
+            );
+            assert_eq!(outcome.restore, RestoreStatus::Restored);
+        }
+
+        #[test]
+        fn failure_errors_never_contain_clipboard_or_transcript_text() {
+            let secrets = ["clipboard secret", "transcript secret"];
+
+            let copy_log = Arc::new(Mutex::new(Vec::new()));
+            let mut copy_failure_clipboard =
+                RestoreClipboard::new(&copy_log, Ok(Some("clipboard secret".to_owned())))
+                    .failing_copy_on(1);
+            let mut copy_failure_paste = RestorePaste {
+                log: Arc::clone(&copy_log),
+                fail: false,
+            };
+            let copy_error = copy_paste_and_restore(
+                &mut copy_failure_clipboard,
+                &mut copy_failure_paste,
+                "transcript secret",
+                "",
+                Duration::from_millis(1),
+                wait_logger(&copy_log),
+            )
+            .expect_err("copy fails");
+            let copy_message = copy_error.to_string();
+            for secret in secrets {
+                assert!(
+                    !copy_message.contains(secret),
+                    "copy error leaked {secret:?}"
+                );
+            }
+
+            let paste_log = Arc::new(Mutex::new(Vec::new()));
+            let mut paste_failure_clipboard =
+                RestoreClipboard::new(&paste_log, Ok(Some("clipboard secret".to_owned())));
+            let mut paste_failure_paste = RestorePaste {
+                log: Arc::clone(&paste_log),
+                fail: true,
+            };
+            let paste_error = copy_paste_and_restore(
+                &mut paste_failure_clipboard,
+                &mut paste_failure_paste,
+                "transcript secret",
+                "",
+                Duration::from_millis(1),
+                wait_logger(&paste_log),
+            )
+            .expect_err("paste fails");
+            let paste_message = paste_error.to_string();
+            for secret in secrets {
+                assert!(
+                    !paste_message.contains(secret),
+                    "paste error leaked {secret:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn outcome_never_exposes_clipboard_or_transcript_text() {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let mut clipboard =
+                RestoreClipboard::new(&log, Ok(Some("clipboard secret".to_owned())));
+            let mut paste = RestorePaste {
+                log: Arc::clone(&log),
+                fail: false,
+            };
+
+            let outcome = copy_paste_and_restore(
+                &mut clipboard,
+                &mut paste,
+                "transcript secret",
+                "",
+                Duration::from_millis(1),
+                wait_logger(&log),
+            )
+            .expect("paste and restore succeed");
+
+            let rendered = format!("{outcome:?}");
+            assert!(!rendered.contains("clipboard secret"));
+            assert!(!rendered.contains("transcript secret"));
         }
     }
 }
